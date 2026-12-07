@@ -24,13 +24,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -47,6 +51,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,18 +63,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.officescan.app.model.ExportFormat
 import com.officescan.app.model.PdfQuality
+import com.officescan.app.model.ScanDocument
 import com.officescan.app.model.ScanPage
+import com.officescan.app.model.WatermarkConfig
+import com.officescan.app.model.WatermarkStyle
 import com.officescan.app.processing.BitmapUtils
+import com.officescan.app.processing.ImageExportResult
 import com.officescan.app.processing.PdfExportResult
 import com.officescan.app.ui.theme.CardWhite
 import com.officescan.app.ui.theme.DangerRed
@@ -81,31 +91,36 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+/**
+ * 单个文档项目详情页：管理该项目的全部扫描页，并支持独立导出（无水印或带日期水印）PDF。
+ */
 @Composable
-fun HomeScreen(
-    pages: List<ScanPage>,
-    defaultFileName: () -> String,
+fun DocumentDetailScreen(
+    document: ScanDocument,
+    defaultWatermarkDate: String,
     exportResult: PdfExportResult?,
-    onStartCamera: () -> Unit,
-    onPickFromGallery: () -> Unit,
+    imageExportResult: ImageExportResult?,
+    onBackToProjects: () -> Unit,
+    onRenameDocument: (String) -> Unit,
+    onAddByCamera: () -> Unit,
+    onAddByGallery: () -> Unit,
     onEditPage: (ScanPage) -> Unit,
     onRotatePage: (String) -> Unit,
     onMovePage: (Int, Int) -> Unit,
     onDeletePage: (String) -> Unit,
-    onClearAll: () -> Unit,
-    onExportPdf: (String, PdfQuality) -> Unit,
+    onExport: (ExportFormat, String, PdfQuality, WatermarkConfig) -> Unit,
     onDismissExportResult: () -> Unit
 ) {
     val context = LocalContext.current
     var showExportDialog by remember { mutableStateOf(false) }
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(SurfaceBg)
     ) {
-        // 顶部栏
+        // 顶部栏：返回项目列表 + 可点击重命名的项目名
         Surface(
             color = CardWhite,
             shadowElevation = 1.dp
@@ -114,155 +129,145 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "简扫PDF",
-                    color = TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                if (pages.isNotEmpty()) {
-                    Spacer(Modifier.width(10.dp))
-                    Surface(
-                        color = PrimaryBlue.copy(alpha = 0.1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
+                IconButton(onClick = onBackToProjects) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回项目列表",
+                        tint = TextPrimary
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { showRenameDialog = true }
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "共 ${pages.size} 页",
-                            color = PrimaryBlue,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            text = document.title,
+                            color = TextPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Rounded.Edit,
+                            contentDescription = "修改项目名",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(15.dp)
                         )
                     }
-                }
-                Spacer(Modifier.weight(1f))
-                if (pages.isNotEmpty()) {
-                    TextButton(onClick = { showClearConfirm = true }) {
-                        Text("清空", color = TextSecondary, fontSize = 14.sp)
-                    }
+                    Text(
+                        text = "共 ${document.pages.size} 页 · 点击页面可批注/打码/调边",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
                 }
             }
         }
 
-        // 主体区域
-        if (pages.isEmpty()) {
-            EmptyHomeContent(
-                onStartCamera = onStartCamera,
-                onPickFromGallery = onPickFromGallery,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            )
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                itemsIndexed(pages, key = { _, page -> page.id }) { index, page ->
-                    ScanPageCard(
-                        page = page,
-                        index = index,
-                        total = pages.size,
-                        onClick = { onEditPage(page) },
-                        onMoveLeft = { onMovePage(index, -1) },
-                        onMoveRight = { onMovePage(index, 1) },
-                        onRotate = { onRotatePage(page.id) },
-                        onDelete = { onDeletePage(page.id) }
-                    )
-                }
+        // 页面网格
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            itemsIndexed(document.pages, key = { _, page -> page.id }) { index, page ->
+                ScanPageCard(
+                    page = page,
+                    index = index,
+                    total = document.pages.size,
+                    onClick = { onEditPage(page) },
+                    onMoveLeft = { onMovePage(index, -1) },
+                    onMoveRight = { onMovePage(index, 1) },
+                    onRotate = { onRotatePage(page.id) },
+                    onDelete = { onDeletePage(page.id) }
+                )
             }
+        }
 
-            // 底部固定操作栏
-            Surface(
-                color = CardWhite,
-                shadowElevation = 8.dp
+        // 底部固定操作栏
+        Surface(
+            color = CardWhite,
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                OutlinedButton(
+                    onClick = onAddByCamera,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(48.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = onStartCamera,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(Icons.Rounded.CameraAlt, contentDescription = "加拍", modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("加拍", fontSize = 14.sp)
-                    }
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = "加拍", modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("加拍", fontSize = 14.sp)
+                }
 
-                    OutlinedButton(
-                        onClick = onPickFromGallery,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = "相册", modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("相册", fontSize = 14.sp)
-                    }
+                OutlinedButton(
+                    onClick = onAddByGallery,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = "相册", modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("相册", fontSize = 14.sp)
+                }
 
-                    Button(
-                        onClick = { showExportDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                    ) {
-                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("导出 PDF", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                Button(
+                    onClick = { showExportDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出 PDF/图片", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     }
 
-    if (showClearConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
-            title = { Text("清空当前文档？") },
-            text = { Text("将移除当前列表中的 ${pages.size} 页扫描记录，不会影响已导出的 PDF 文件。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showClearConfirm = false
-                        onClearAll()
-                    }
-                ) {
-                    Text("确认清空", color = DangerRed)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
-                }
+    if (showRenameDialog) {
+        RenameDocumentDialog(
+            initialTitle = document.title,
+            onDismiss = { showRenameDialog = false },
+            onConfirm = { newTitle ->
+                showRenameDialog = false
+                onRenameDocument(newTitle)
             }
         )
     }
 
     if (showExportDialog) {
-        ExportPdfDialog(
-            initialName = remember(showExportDialog) { defaultFileName() },
-            pageCount = pages.size,
+        ExportDocumentDialog(
+            initialName = document.title,
+            defaultWatermarkDate = defaultWatermarkDate,
+            pageCount = document.pages.size,
             onDismiss = { showExportDialog = false },
-            onConfirm = { name, quality ->
+            onConfirm = { format, name, quality, watermark ->
                 showExportDialog = false
-                onExportPdf(name, quality)
+                onExport(format, name, quality, watermark)
             }
         )
     }
@@ -277,7 +282,7 @@ fun HomeScreen(
                     putExtra(Intent.EXTRA_STREAM, exportResult.shareUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "分享无水印 PDF"))
+                context.startActivity(Intent.createChooser(shareIntent, "分享 PDF"))
             },
             onOpen = {
                 val openIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -290,83 +295,30 @@ fun HomeScreen(
             }
         )
     }
-}
 
-@Composable
-private fun EmptyHomeContent(
-    onStartCamera: () -> Unit,
-    onPickFromGallery: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier.padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(84.dp)
-                .clip(CircleShape)
-                .background(PrimaryBlue.copy(alpha = 0.1f))
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.PictureAsPdf,
-                contentDescription = null,
-                tint = PrimaryBlue,
-                modifier = Modifier.size(42.dp)
-            )
-        }
-        Spacer(Modifier.height(20.dp))
-        Text(
-            text = "开始扫描办公文件",
-            color = TextPrimary,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
+    if (imageExportResult != null) {
+        ImageExportSuccessDialog(
+            result = imageExportResult,
+            onDismiss = onDismissExportResult,
+            onShare = {
+                val uris = imageExportResult.shareUris
+                if (uris.size == 1) {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, uris.first())
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "分享图片"))
+                } else if (uris.size > 1) {
+                    val shareIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        type = "image/jpeg"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "分享全部图片"))
+                }
+            }
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "纯离线处理 · 自动切边去阴影 · 保留红公章\n一键导出无水印标准 A4 PDF",
-            color = TextSecondary,
-            fontSize = 14.sp,
-            lineHeight = 21.sp,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(34.dp))
-
-        Button(
-            onClick = onStartCamera,
-            colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-        ) {
-            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("拍照扫描", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        OutlinedButton(
-            onClick = onPickFromGallery,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, DividerLight),
-            colors = ButtonDefaults.outlinedButtonColors(containerColor = CardWhite),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-        ) {
-            Icon(
-                Icons.Rounded.PhotoLibrary,
-                contentDescription = null,
-                tint = TextPrimary,
-                modifier = Modifier.size(22.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text("从相册导入（支持多选）", color = TextPrimary, fontSize = 15.sp)
-        }
     }
 }
 
@@ -414,7 +366,6 @@ private fun ScanPageCard(
                     )
                 }
 
-                // 页码标签
                 Surface(
                     color = Color.Black.copy(alpha = 0.65f),
                     shape = RoundedCornerShape(8.dp),
@@ -431,7 +382,6 @@ private fun ScanPageCard(
                     )
                 }
 
-                // 滤镜标识
                 Surface(
                     color = CardWhite.copy(alpha = 0.9f),
                     shape = RoundedCornerShape(8.dp),
@@ -505,37 +455,89 @@ private fun ScanPageCard(
 }
 
 @Composable
-private fun ExportPdfDialog(
+private fun ExportDocumentDialog(
     initialName: String,
+    defaultWatermarkDate: String,
     pageCount: Int,
     onDismiss: () -> Unit,
-    onConfirm: (String, PdfQuality) -> Unit
+    onConfirm: (ExportFormat, String, PdfQuality, WatermarkConfig) -> Unit
 ) {
+    var selectedFormat by remember { mutableStateOf(ExportFormat.PDF) }
     var fileName by remember { mutableStateOf(initialName) }
     var selectedQuality by remember { mutableStateOf(PdfQuality.HIGH) }
+    var enableWatermark by remember { mutableStateOf(false) }
+    var watermarkText by remember { mutableStateOf(defaultWatermarkDate) }
+    var watermarkStyle by remember { mutableStateOf(WatermarkStyle.BOTTOM_RIGHT) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "导出无水印 PDF（共 $pageCount 页）",
+                text = "导出文档（共 $pageCount 页）",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold
             )
         },
         text = {
-            Column {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                // 导出格式选择：PDF 或 图片
+                Text("导出格式", color = TextSecondary, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ExportFormat.entries.forEach { format ->
+                        val selected = selectedFormat == format
+                        Surface(
+                            onClick = { selectedFormat = format },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) PrimaryBlue else SurfaceBg,
+                            border = BorderStroke(1.dp, if (selected) PrimaryBlue else DividerLight),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (format == ExportFormat.PDF) {
+                                        Icons.Rounded.PictureAsPdf
+                                    } else {
+                                        Icons.Rounded.Image
+                                    },
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else TextPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = format.label,
+                                    color = if (selected) Color.White else TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = fileName,
                     onValueChange = { fileName = it },
                     label = { Text("文件名") },
-                    suffix = { Text(".pdf") },
+                    suffix = { Text(if (selectedFormat == ExportFormat.PDF) ".pdf" else ".jpg") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
                 Spacer(Modifier.height(14.dp))
                 Text("清晰度档位", color = TextSecondary, fontSize = 13.sp)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
                 PdfQuality.entries.forEach { quality ->
                     val selected = selectedQuality == quality
@@ -549,31 +551,151 @@ private fun ExportPdfDialog(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp)
+                            .padding(vertical = 3.dp)
                     ) {
                         Text(
                             text = quality.label,
                             color = if (selected) PrimaryBlue else TextPrimary,
                             fontSize = 14.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                         )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = DividerLight)
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "添加日期/用途水印",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (enableWatermark) "已开启，将打印到每一页" else "关闭即导出纯净无水印版",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = enableWatermark,
+                        onCheckedChange = { enableWatermark = it },
+                        colors = SwitchDefaults.colors(checkedTrackColor = PrimaryBlue)
+                    )
+                }
+
+                if (enableWatermark) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = watermarkText,
+                        onValueChange = { watermarkText = it },
+                        label = { Text("水印内容（可自由编辑）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WatermarkStyle.entries.forEach { style ->
+                            val selected = watermarkStyle == style
+                            Surface(
+                                onClick = { watermarkStyle = style },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) PrimaryBlue.copy(alpha = 0.08f) else SurfaceBg,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (selected) PrimaryBlue else DividerLight
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    color = if (selected) PrimaryBlue else TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(fileName, selectedQuality) },
+                onClick = {
+                    onConfirm(
+                        selectedFormat,
+                        fileName,
+                        selectedQuality,
+                        WatermarkConfig(
+                            enabled = enableWatermark,
+                            text = watermarkText,
+                            style = watermarkStyle
+                        )
+                    )
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("立即生成")
+                Text(if (selectedFormat == ExportFormat.PDF) "生成 PDF" else "保存图片")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ImageExportSuccessDialog(
+    result: ImageExportResult,
+    onDismiss: () -> Unit,
+    onShare: () -> Unit
+) {
+    val sizeText = remember(result.totalSizeBytes) { formatFileSize(result.totalSizeBytes) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (result.hasWatermark) "图片已保存（含水印）" else "图片已保存（无水印）",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("导出数量：共 ${result.pageCount} 张 JPG 图片", fontSize = 14.sp, color = TextPrimary)
+                Text("总大小：$sizeText", fontSize = 14.sp, color = TextSecondary)
+                Text("保存位置：${result.displayLocation}", fontSize = 13.sp, color = TextSecondary)
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onShare,
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("分享图片（微信/钉钉等）", fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("完成")
             }
         }
     )
@@ -591,7 +713,10 @@ private fun ExportSuccessDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text("PDF 已生成（无水印）", fontWeight = FontWeight.Bold)
+            Text(
+                text = if (result.hasWatermark) "PDF 已生成（含日期水印）" else "PDF 已生成（无水印）",
+                fontWeight = FontWeight.Bold
+            )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

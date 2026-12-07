@@ -4,9 +4,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
@@ -15,6 +17,8 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.officescan.app.model.PdfQuality
 import com.officescan.app.model.ScanPage
+import com.officescan.app.model.WatermarkConfig
+import com.officescan.app.model.WatermarkStyle
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -25,18 +29,18 @@ data class PdfExportResult(
     val fileName: String,
     val shareUri: Uri,
     val displayLocation: String,
-    val fileSizeBytes: Long
+    val fileSizeBytes: Long,
+    val hasWatermark: Boolean
 )
 
 /**
- * 基于 Android 原生 PdfDocument 导出标准 A4 无水印 PDF：
- * - 零水印、零页眉页脚、零第三方付费库
- * - 自动匹配竖版/横版 A4 纸张方向
- * - 自动保存到系统「下载/简扫PDF」目录（适配澎湃 OS / Android 10+ 无需存储权限）并生成可分享 Uri
+ * 基于 Android 原生 PdfDocument 导出标准 A4 PDF：
+ * - 默认完全无水印
+ * - 可选添加矢量级「日期水印」（支持右下角简洁日期 / 全页斜向平铺）
+ * - 自动匹配竖版/横版 A4 纸张方向，自动保存到系统「Download/简扫PDF」并生成分享 Uri
  */
 object PdfExporter {
 
-    // 标准 A4 尺寸（PDF 点单位：72 DPI）
     private const val A4_SHORT_PT = 595
     private const val A4_LONG_PT = 842
     private const val PAGE_MARGIN_PT = 12f
@@ -45,7 +49,8 @@ object PdfExporter {
         context: Context,
         pages: List<ScanPage>,
         rawFileName: String,
-        quality: PdfQuality
+        quality: PdfQuality,
+        watermark: WatermarkConfig = WatermarkConfig()
     ): PdfExportResult {
         require(pages.isNotEmpty()) { "至少需要一页扫描文档才能导出 PDF" }
 
@@ -56,6 +61,7 @@ object PdfExporter {
         val cacheFile = File(BitmapUtils.getExportsDir(context), safeName)
         val pdfDocument = PdfDocument()
         val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val effectiveWatermark = watermark.enabled && watermark.text.isNotBlank()
 
         try {
             pages.forEachIndexed { index, scanPage ->
@@ -91,6 +97,17 @@ object PdfExporter {
                         RectF(left, top, left + drawW, top + drawH),
                         drawPaint
                     )
+
+                    if (effectiveWatermark) {
+                        drawDateWatermark(
+                            canvas = canvas,
+                            pageW = pageW.toFloat(),
+                            pageH = pageH.toFloat(),
+                            text = watermark.text.trim(),
+                            style = watermark.style
+                        )
+                    }
+
                     pdfDocument.finishPage(page)
                 } finally {
                     prepared.recycle()
@@ -115,13 +132,59 @@ object PdfExporter {
             fileName = safeName,
             shareUri = shareUri,
             displayLocation = savedLocation,
-            fileSizeBytes = cacheFile.length()
+            fileSizeBytes = cacheFile.length(),
+            hasWatermark = effectiveWatermark
         )
     }
 
-    /**
-     * 按档位缩放并控制压缩率，避免生成的 PDF 体积过大。
-     */
+    private fun drawDateWatermark(
+        canvas: Canvas,
+        pageW: Float,
+        pageH: Float,
+        text: String,
+        style: WatermarkStyle
+    ) {
+        when (style) {
+            WatermarkStyle.BOTTOM_RIGHT -> {
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(165, 78, 89, 105)
+                    textSize = 11f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+                    textAlign = Paint.Align.RIGHT
+                }
+                canvas.drawText(text, pageW - 22f, pageH - 16f, paint)
+            }
+
+            WatermarkStyle.TILED -> {
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(38, 78, 89, 105)
+                    textSize = 18f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                }
+                val textW = paint.measureText(text).coerceAtLeast(90f)
+                val stepX = (textW + 85f).coerceAtLeast(180f)
+                val stepY = 145f
+
+                canvas.save()
+                canvas.rotate(-28f, pageW / 2f, pageH / 2f)
+                var row = 0
+                var y = -pageH * 0.35f
+                while (y < pageH * 1.35f) {
+                    val xOffset = if (row % 2 == 0) 0f else stepX * 0.5f
+                    var x = -pageW * 0.35f + xOffset
+                    while (x < pageW * 1.35f) {
+                        canvas.drawText(text, x, y, paint)
+                        x += stepX
+                    }
+                    y += stepY
+                    row++
+                }
+                canvas.restore()
+            }
+        }
+    }
+
     private fun prepareForPdf(source: Bitmap, quality: PdfQuality): Bitmap {
         val scaled = BitmapUtils.scaleDownIfNeeded(source, quality.maxLongEdgePx)
         val baos = ByteArrayOutputStream()

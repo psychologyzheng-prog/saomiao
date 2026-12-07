@@ -51,14 +51,22 @@ data class DocumentCorners(
  * 办公文档画面强化模式。
  */
 enum class FilterMode(val label: String, val description: String) {
-    COLOR_ENHANCED("彩色增强", "去阴影、提白底，保留红公章与蓝字"),
+    COLOR_ENHANCED("彩色增强", "强力去阴影提纯白，保留红章与手写批注"),
     BW_SHARP("高清黑白", "打印级清晰度，适合纯文字合同"),
     GRAYSCALE("文档灰度", "去阴影柔和灰度，适合表格与票据"),
     ORIGINAL("原图", "仅切边拉直，不做色彩增强")
 }
 
 /**
- * PDF 导出清晰度档位。
+ * 导出文件格式：PDF 或 图片（JPG 存相册）。
+ */
+enum class ExportFormat(val label: String) {
+    PDF("PDF 文档"),
+    IMAGE("图片（存相册）")
+}
+
+/**
+ * 导出清晰度档位。
  */
 enum class PdfQuality(
     val label: String,
@@ -70,7 +78,42 @@ enum class PdfQuality(
 }
 
 /**
- * 扫描队列中的单页数据。
+ * 日期水印样式。
+ */
+enum class WatermarkStyle(val label: String) {
+    BOTTOM_RIGHT("右下角日期"),
+    TILED("全页斜向平铺")
+}
+
+/**
+ * 导出水印配置（默认关闭，导出纯净无水印版）。
+ */
+data class WatermarkConfig(
+    val enabled: Boolean = false,
+    val text: String = "",
+    val style: WatermarkStyle = WatermarkStyle.BOTTOM_RIGHT
+)
+
+/**
+ * 标注笔画类型：手写批注 或 马赛克打码。
+ */
+enum class MarkupType {
+    PEN,
+    MOSAIC
+}
+
+/**
+ * 单条矢量标注/马赛克轨迹（坐标归一化到 [0f, 1f]，分辨率无关）。
+ */
+data class MarkupStroke(
+    val type: MarkupType,
+    val colorArgb: Int,
+    val widthFraction: Float,
+    val points: List<NormalizedPoint>
+)
+
+/**
+ * 扫描项目中的单页数据。
  */
 data class ScanPage(
     val id: String = UUID.randomUUID().toString(),
@@ -79,5 +122,17 @@ data class ScanPage(
     val corners: DocumentCorners = DocumentCorners.DEFAULT_INSET,
     val filterMode: FilterMode = FilterMode.COLOR_ENHANCED,
     val rotationDegrees: Int = 0,
+    val markups: List<MarkupStroke> = emptyList(),
     val version: Long = System.currentTimeMillis()
+)
+
+/**
+ * 独立的扫描文档项目，包含名称、时间与多页列表。
+ */
+data class ScanDocument(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val pages: List<ScanPage> = emptyList()
 )

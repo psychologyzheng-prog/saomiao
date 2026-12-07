@@ -24,17 +24,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.officescan.app.ui.screens.AnnotateScreen
 import com.officescan.app.ui.screens.CameraScreen
+import com.officescan.app.ui.screens.DocumentDetailScreen
+import com.officescan.app.ui.screens.DocumentsScreen
 import com.officescan.app.ui.screens.EditorScreen
-import com.officescan.app.ui.screens.HomeScreen
+import com.officescan.app.ui.screens.IdCardScreen
 import com.officescan.app.ui.theme.OfficeScannerTheme
 import com.officescan.app.ui.theme.PrimaryBlue
 import com.officescan.app.viewmodel.AppScreen
@@ -47,7 +54,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 本地初始化 OpenCV（纯离线，不依赖任何外部组件）
         if (!OpenCVLoader.initLocal()) {
             Toast.makeText(this, "图像处理引擎初始化失败", Toast.LENGTH_LONG).show()
         }
@@ -65,25 +71,29 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsState()
+    var pendingGalleryNewProject by remember { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 30)
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.onGalleryImagesSelected(uris)
+            viewModel.onGalleryImagesSelected(uris, createNewProject = pendingGalleryNewProject)
         }
     }
 
-    val launchGallery: () -> Unit = {
+    val launchGallery: (Boolean) -> Unit = { asNewProject ->
+        pendingGalleryNewProject = asNewProject
         galleryPicker.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
     }
 
-    // 处理系统返回手势
-    BackHandler(enabled = state.screen != AppScreen.HOME) {
+    BackHandler(enabled = state.screen != AppScreen.PROJECTS) {
         when (state.screen) {
-            AppScreen.CAMERA -> viewModel.goHome()
+            AppScreen.DETAIL -> viewModel.goToProjectsList()
+            AppScreen.CAMERA -> viewModel.exitCamera()
+            AppScreen.ID_CARD -> viewModel.goToProjectsList()
+            AppScreen.ANNOTATE -> viewModel.exitAnnotateWithoutSave()
             AppScreen.EDITOR -> {
                 if (state.editor.step == EditorStep.CROP && state.editor.previewBitmap != null) {
                     viewModel.proceedToEnhanceStep()
@@ -91,31 +101,58 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                     viewModel.discardEditorAndBack()
                 }
             }
-            AppScreen.HOME -> Unit
+            AppScreen.PROJECTS -> Unit
         }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         when (state.screen) {
-            AppScreen.HOME -> HomeScreen(
-                pages = state.pages,
-                defaultFileName = viewModel::defaultPdfFileName,
-                exportResult = state.exportResult,
-                onStartCamera = viewModel::openCamera,
-                onPickFromGallery = launchGallery,
-                onEditPage = viewModel::editExistingPage,
-                onRotatePage = viewModel::rotatePageOnHome,
-                onMovePage = viewModel::movePage,
-                onDeletePage = viewModel::deletePage,
-                onClearAll = viewModel::clearAllPages,
-                onExportPdf = viewModel::exportPdf,
-                onDismissExportResult = viewModel::dismissExportResult
+            AppScreen.PROJECTS -> DocumentsScreen(
+                documents = state.documents,
+                onNewCameraProject = viewModel::startNewCameraProject,
+                onNewGalleryProject = { launchGallery(true) },
+                onOpenIdCardStitcher = viewModel::openIdCardStitcher,
+                onOpenDocument = viewModel::openDocument,
+                onRenameDocument = viewModel::renameDocument,
+                onDeleteDocument = viewModel::deleteDocument
             )
 
+            AppScreen.DETAIL -> {
+                val activeDoc = state.activeDocument
+                if (activeDoc != null) {
+                    DocumentDetailScreen(
+                        document = activeDoc,
+                        defaultWatermarkDate = viewModel.defaultTodayDateText(),
+                        exportResult = state.exportResult,
+                        imageExportResult = state.imageExportResult,
+                        onBackToProjects = viewModel::goToProjectsList,
+                        onRenameDocument = { newTitle -> viewModel.renameDocument(activeDoc.id, newTitle) },
+                        onAddByCamera = viewModel::openCameraForActiveProject,
+                        onAddByGallery = { launchGallery(false) },
+                        onEditPage = viewModel::editExistingPage,
+                        onRotatePage = viewModel::rotatePageInActiveDocument,
+                        onMovePage = viewModel::movePageInActiveDocument,
+                        onDeletePage = viewModel::deletePageInActiveDocument,
+                        onExport = viewModel::exportActiveDocument,
+                        onDismissExportResult = viewModel::dismissExportResult
+                    )
+                } else {
+                    DocumentsScreen(
+                        documents = state.documents,
+                        onNewCameraProject = viewModel::startNewCameraProject,
+                        onNewGalleryProject = { launchGallery(true) },
+                        onOpenIdCardStitcher = viewModel::openIdCardStitcher,
+                        onOpenDocument = viewModel::openDocument,
+                        onRenameDocument = viewModel::renameDocument,
+                        onDeleteDocument = viewModel::deleteDocument
+                    )
+                }
+            }
+
             AppScreen.CAMERA -> CameraScreen(
-                scannedCount = state.pages.size,
-                onBack = viewModel::goHome,
-                onPickFromGallery = launchGallery,
+                scannedCount = state.activeDocument?.pages?.size ?: 0,
+                onBack = viewModel::exitCamera,
+                onPickFromGallery = { launchGallery(false) },
                 onPhotoCaptured = viewModel::onPhotoCaptured,
                 onError = viewModel::reportError
             )
@@ -129,12 +166,32 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                 onBackToCrop = viewModel::goToCropStep,
                 onSelectFilter = viewModel::selectFilter,
                 onRotate = viewModel::rotateEditorPreview,
+                onOpenAnnotate = viewModel::openAnnotateFromEditor,
                 onSave = viewModel::saveEditorPage,
                 onCancel = viewModel::discardEditorAndBack
             )
+
+            AppScreen.ANNOTATE -> {
+                val baseBmp = state.editor.basePreviewBitmap ?: state.editor.previewBitmap
+                if (baseBmp != null && !baseBmp.isRecycled) {
+                    AnnotateScreen(
+                        baseBitmap = baseBmp,
+                        initialMarkups = state.editor.markups,
+                        onConfirm = viewModel::applyMarkupsFromAnnotate,
+                        onCancel = viewModel::exitAnnotateWithoutSave
+                    )
+                } else {
+                    LaunchedEffect(Unit) { viewModel.exitAnnotateWithoutSave() }
+                }
+            }
+
+            AppScreen.ID_CARD -> IdCardScreen(
+                onBack = viewModel::goToProjectsList,
+                onConfirmA4 = viewModel::saveIdCardA4Document,
+                onError = viewModel::reportError
+            )
         }
 
-        // 全局处理中遮罩
         if (state.isBusy) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -167,7 +224,6 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
             }
         }
 
-        // 错误提示弹窗
         val err = state.errorMessage
         if (err != null) {
             AlertDialog(

@@ -6,13 +6,21 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.officescan.app.model.DocumentCorners
+import com.officescan.app.model.ExportFormat
 import com.officescan.app.model.FilterMode
+import com.officescan.app.model.MarkupStroke
 import com.officescan.app.model.PdfQuality
+import com.officescan.app.model.ScanDocument
 import com.officescan.app.model.ScanPage
+import com.officescan.app.model.WatermarkConfig
 import com.officescan.app.processing.BitmapUtils
 import com.officescan.app.processing.DocumentProcessor
+import com.officescan.app.processing.ImageExportResult
+import com.officescan.app.processing.ImageExporter
+import com.officescan.app.processing.MarkupRenderer
 import com.officescan.app.processing.PdfExportResult
 import com.officescan.app.processing.PdfExporter
+import com.officescan.app.storage.DocumentRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,9 +35,12 @@ import java.util.Locale
 import java.util.UUID
 
 enum class AppScreen {
-    HOME,
+    PROJECTS,
+    DETAIL,
     CAMERA,
-    EDITOR
+    EDITOR,
+    ANNOTATE,
+    ID_CARD
 }
 
 enum class EditorStep {
@@ -44,26 +55,33 @@ data class EditorState(
     val corners: DocumentCorners = DocumentCorners.DEFAULT_INSET,
     val filterMode: FilterMode = FilterMode.COLOR_ENHANCED,
     val rotationDegrees: Int = 0,
+    val markups: List<MarkupStroke> = emptyList(),
     val step: EditorStep = EditorStep.CROP,
     val isProcessing: Boolean = false,
+    val basePreviewBitmap: Bitmap? = null,
     val previewBitmap: Bitmap? = null,
     val originalBitmap: Bitmap? = null
 )
 
 data class ScanUiState(
-    val screen: AppScreen = AppScreen.HOME,
-    val pages: List<ScanPage> = emptyList(),
+    val screen: AppScreen = AppScreen.PROJECTS,
+    val documents: List<ScanDocument> = emptyList(),
+    val activeDocumentId: String? = null,
     val editor: EditorState = EditorState(),
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val exportResult: PdfExportResult? = null,
+    val imageExportResult: ImageExportResult? = null,
     val errorMessage: String? = null
-)
+) {
+    val activeDocument: ScanDocument?
+        get() = documents.find { it.id == activeDocumentId }
+}
 
 private data class PreparedEdit(
     val originalPath: String,
     val originalBitmap: Bitmap,
-    val previewBitmap: Bitmap?,
+    val basePreviewBitmap: Bitmap?,
     val corners: DocumentCorners,
     val startStep: EditorStep
 )
@@ -73,16 +91,75 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(ScanUiState())
     val uiState: StateFlow<ScanUiState> = _uiState.asStateFlow()
 
-    fun openCamera() {
+    init {
+        loadSavedDocuments()
+    }
+
+    private fun loadSavedDocuments() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                DocumentRepository.loadDocuments(getApplication())
+            }
+            _uiState.update { it.copy(documents = loaded) }
+        }
+    }
+
+    private fun persistDocuments(docs: List<ScanDocument>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            DocumentRepository.saveDocuments(getApplication(), docs)
+        }
+    }
+
+    fun startNewCameraProject() {
+        _uiState.update {
+            it.copy(
+                activeDocumentId = null,
+                screen = AppScreen.CAMERA,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun openIdCardStitcher() {
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.ID_CARD,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun openCameraForActiveProject() {
         _uiState.update { it.copy(screen = AppScreen.CAMERA, errorMessage = null) }
     }
 
-    fun goHome() {
+    fun openDocument(documentId: String) {
+        _uiState.update {
+            it.copy(
+                activeDocumentId = documentId,
+                screen = AppScreen.DETAIL,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun goToProjectsList() {
         releaseEditorBitmaps()
         _uiState.update {
             it.copy(
-                screen = AppScreen.HOME,
+                screen = AppScreen.PROJECTS,
+                activeDocumentId = null,
                 editor = EditorState(),
+                errorMessage = null
+            )
+        }
+    }
+
+    fun exitCamera() {
+        val hasActive = _uiState.value.activeDocument != null
+        _uiState.update {
+            it.copy(
+                screen = if (hasActive) AppScreen.DETAIL else AppScreen.PROJECTS,
                 errorMessage = null
             )
         }
@@ -97,15 +174,102 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissExportResult() {
-        _uiState.update { it.copy(exportResult = null) }
+        _uiState.update { it.copy(exportResult = null, imageExportResult = null) }
+    }
+
+    fun renameDocument(documentId: String, newTitle: String) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty()) return
+        val updated = _uiState.value.documents.map { doc ->
+            if (doc.id == documentId) {
+                doc.copy(title = cleaned, updatedAt = System.currentTimeMillis())
+            } else doc
+        }.sortedByDescending { it.updatedAt }
+        _uiState.update { it.copy(documents = updated) }
+        persistDocuments(updated)
+    }
+
+    fun deleteDocument(documentId: String) {
+        val target = _uiState.value.documents.find { it.id == documentId } ?: return
+        target.pages.forEach { page ->
+            File(page.originalPath).delete()
+            File(page.processedPath).delete()
+        }
+        val updated = _uiState.value.documents.filterNot { it.id == documentId }
+        val wasActive = _uiState.value.activeDocumentId == documentId
+        _uiState.update { state ->
+            state.copy(
+                documents = updated,
+                activeDocumentId = if (wasActive) null else state.activeDocumentId,
+                screen = if (wasActive && state.screen == AppScreen.DETAIL) AppScreen.PROJECTS else state.screen
+            )
+        }
+        persistDocuments(updated)
     }
 
     /**
-     * 相机拍摄完成后调用：校正 EXIF -> 自动识别文档四角 -> 识别成功直接拉直并强化预览（免去手动拖角）。
+     * 将身份证正反面拼合好的标准 A4 页面保存为一个全新独立项目，方便继续加用途水印/马赛克或导出。
      */
+    fun saveIdCardA4Document(a4Bitmap: Bitmap) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在保存身份证 A4 项目...") }
+            try {
+                val context = getApplication<Application>()
+                val scansDir = BitmapUtils.getScansDir(context)
+                val pageId = UUID.randomUUID().toString()
+                val origFile = File(scansDir, "${pageId}_orig.jpg")
+                val procFile = File(scansDir, "${pageId}_proc.jpg")
+
+                withContext(Dispatchers.IO) {
+                    BitmapUtils.saveJpeg(a4Bitmap, origFile, 95)
+                    BitmapUtils.saveJpeg(a4Bitmap, procFile, 94)
+                }
+
+                val now = System.currentTimeMillis()
+                val page = ScanPage(
+                    id = pageId,
+                    originalPath = origFile.absolutePath,
+                    processedPath = procFile.absolutePath,
+                    corners = DocumentCorners.FULL_IMAGE,
+                    filterMode = FilterMode.ORIGINAL,
+                    rotationDegrees = 0,
+                    markups = emptyList(),
+                    version = now
+                )
+                val title = "身份证A4_${SimpleDateFormat("MMdd_HHmm", Locale.getDefault()).format(Date(now))}"
+                val newDoc = ScanDocument(
+                    id = UUID.randomUUID().toString(),
+                    title = title,
+                    createdAt = now,
+                    updatedAt = now,
+                    pages = listOf(page)
+                )
+                val updatedDocs = listOf(newDoc) + _uiState.value.documents
+                _uiState.update {
+                    it.copy(
+                        documents = updatedDocs,
+                        activeDocumentId = newDoc.id,
+                        screen = AppScreen.DETAIL,
+                        isBusy = false,
+                        busyMessage = ""
+                    )
+                }
+                persistDocuments(updatedDocs)
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        errorMessage = "保存失败：${t.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
     fun onPhotoCaptured(capturedFile: File) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在自动切边并强化画面...") }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在自动切边并强力去阴影...") }
             try {
                 val context = getApplication<Application>()
                 val pageId = UUID.randomUUID().toString()
@@ -119,20 +283,18 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                         ?: error("图片解码失败")
                     val detected = DocumentProcessor.detectDocumentCornersOrNull(origBmp, fastMode = false)
                     val corners = detected ?: DocumentCorners.DEFAULT_INSET
-                    val previewBmp = if (detected != null) {
+                    val basePreview = if (detected != null) {
                         DocumentProcessor.processPage(
                             source = origBmp,
                             corners = corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0
                         )
-                    } else {
-                        null
-                    }
+                    } else null
                     PreparedEdit(
                         originalPath = normalized.absolutePath,
                         originalBitmap = origBmp,
-                        previewBitmap = previewBmp,
+                        basePreviewBitmap = basePreview,
                         corners = corners,
                         startStep = if (detected != null) EditorStep.ENHANCE else EditorStep.CROP
                     )
@@ -149,10 +311,12 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             fromCamera = true,
                             originalPath = prepared.originalPath,
                             originalBitmap = prepared.originalBitmap,
-                            previewBitmap = prepared.previewBitmap,
+                            basePreviewBitmap = prepared.basePreviewBitmap,
+                            previewBitmap = prepared.basePreviewBitmap,
                             corners = prepared.corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0,
+                            markups = emptyList(),
                             step = prepared.startStep
                         )
                     )
@@ -169,13 +333,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 从相册导入图片：
-     * - 选 1 张：直接进入切边与强化页，方便精调
-     * - 选多张：自动找边 + 彩色增强批量加入页面列表（后续点任意页都能重调）
-     */
-    fun onGalleryImagesSelected(uris: List<Uri>) {
+    fun onGalleryImagesSelected(uris: List<Uri>, createNewProject: Boolean = false) {
         if (uris.isEmpty()) return
+        if (createNewProject) {
+            _uiState.update { it.copy(activeDocumentId = null) }
+        }
         if (uris.size == 1) {
             importSingleImageForEdit(uris.first())
         } else {
@@ -185,7 +347,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun importSingleImageForEdit(uri: Uri) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在导入并自动切边强化...") }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在导入并自动切边去阴影...") }
             try {
                 val context = getApplication<Application>()
                 val pageId = UUID.randomUUID().toString()
@@ -198,20 +360,18 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                         ?: error("图片解码失败")
                     val detected = DocumentProcessor.detectDocumentCornersOrNull(origBmp, fastMode = false)
                     val corners = detected ?: DocumentCorners.DEFAULT_INSET
-                    val previewBmp = if (detected != null) {
+                    val basePreview = if (detected != null) {
                         DocumentProcessor.processPage(
                             source = origBmp,
                             corners = corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0
                         )
-                    } else {
-                        null
-                    }
+                    } else null
                     PreparedEdit(
                         originalPath = saved.absolutePath,
                         originalBitmap = origBmp,
-                        previewBitmap = previewBmp,
+                        basePreviewBitmap = basePreview,
                         corners = corners,
                         startStep = if (detected != null) EditorStep.ENHANCE else EditorStep.CROP
                     )
@@ -228,10 +388,12 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             fromCamera = false,
                             originalPath = prepared.originalPath,
                             originalBitmap = prepared.originalBitmap,
-                            previewBitmap = prepared.previewBitmap,
+                            basePreviewBitmap = prepared.basePreviewBitmap,
+                            previewBitmap = prepared.basePreviewBitmap,
                             corners = prepared.corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0,
+                            markups = emptyList(),
                             step = prepared.startStep
                         )
                     )
@@ -250,7 +412,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun importMultipleImagesBatch(uris: List<Uri>) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在批量导入与增强（0/${uris.size}）...") }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在批量导入与强化（0/${uris.size}）...") }
             try {
                 val context = getApplication<Application>()
                 val scansDir = BitmapUtils.getScansDir(context)
@@ -258,7 +420,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
                 uris.forEachIndexed { index, uri ->
                     _uiState.update {
-                        it.copy(busyMessage = "正在自动切边与强化（${index + 1}/${uris.size}）...")
+                        it.copy(busyMessage = "正在自动切边与去阴影（${index + 1}/${uris.size}）...")
                     }
                     val page = withContext(Dispatchers.Default) {
                         val pageId = UUID.randomUUID().toString()
@@ -297,15 +459,24 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                     if (page != null) newPages.add(page)
                 }
 
+                if (newPages.isEmpty()) {
+                    _uiState.update {
+                        it.copy(isBusy = false, busyMessage = "", errorMessage = "所选图片均无法解析")
+                    }
+                    return@launch
+                }
+
+                val (updatedDocs, targetDocId) = appendPagesToActiveOrNew(_uiState.value, newPages)
                 _uiState.update {
                     it.copy(
-                        screen = AppScreen.HOME,
-                        pages = it.pages + newPages,
+                        documents = updatedDocs,
+                        activeDocumentId = targetDocId,
+                        screen = AppScreen.DETAIL,
                         isBusy = false,
-                        busyMessage = "",
-                        errorMessage = if (newPages.isEmpty()) "所选图片均无法解析" else null
+                        busyMessage = ""
                     )
                 }
+                persistDocuments(updatedDocs)
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -318,19 +489,26 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 点击首页已有页面进行二次编辑（可直接切换滤镜或重新调整切边）。
-     */
     fun editExistingPage(page: ScanPage) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "正在加载页面...") }
             try {
-                val (origBmp, previewBmp) = withContext(Dispatchers.Default) {
+                val (origBmp, baseBmp, finalPreviewBmp) = withContext(Dispatchers.Default) {
                     val orig = BitmapUtils.decodeSampledBitmap(page.originalPath, 1800)
                         ?: error("找不到原图文件")
-                    val prev = BitmapUtils.decodeSampledBitmap(page.processedPath, 1600)
-                        ?: DocumentProcessor.processPage(orig, page.corners, page.filterMode, page.rotationDegrees)
-                    orig to prev
+                    val base = DocumentProcessor.processPage(
+                        source = orig,
+                        corners = page.corners,
+                        filterMode = page.filterMode,
+                        rotationDegrees = page.rotationDegrees,
+                        markups = emptyList()
+                    )
+                    val preview = if (page.markups.isEmpty()) {
+                        base
+                    } else {
+                        MarkupRenderer.renderMarkups(base, page.markups)
+                    }
+                    Triple(orig, base, preview)
                 }
                 releaseEditorBitmaps()
                 _uiState.update {
@@ -345,9 +523,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             corners = page.corners,
                             filterMode = page.filterMode,
                             rotationDegrees = page.rotationDegrees,
+                            markups = page.markups,
                             step = EditorStep.ENHANCE,
                             originalBitmap = origBmp,
-                            previewBitmap = previewBmp
+                            basePreviewBitmap = baseBmp,
+                            previewBitmap = finalPreviewBmp
                         )
                     )
                 }
@@ -361,6 +541,46 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun openAnnotateFromEditor() {
+        val base = _uiState.value.editor.basePreviewBitmap ?: _uiState.value.editor.previewBitmap ?: return
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.ANNOTATE,
+                editor = it.editor.copy(basePreviewBitmap = base)
+            )
+        }
+    }
+
+    fun applyMarkupsFromAnnotate(strokes: List<MarkupStroke>) {
+        val base = _uiState.value.editor.basePreviewBitmap ?: run {
+            _uiState.update { it.copy(screen = AppScreen.EDITOR) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    screen = AppScreen.EDITOR,
+                    editor = it.editor.copy(markups = strokes, isProcessing = true)
+                )
+            }
+            val rendered = withContext(Dispatchers.Default) {
+                if (strokes.isEmpty()) base else MarkupRenderer.renderMarkups(base, strokes)
+            }
+            _uiState.update {
+                it.copy(
+                    editor = it.editor.copy(
+                        previewBitmap = rendered,
+                        isProcessing = false
+                    )
+                )
+            }
+        }
+    }
+
+    fun exitAnnotateWithoutSave() {
+        _uiState.update { it.copy(screen = AppScreen.EDITOR) }
     }
 
     fun updateEditorCorners(corners: DocumentCorners) {
@@ -412,18 +632,26 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         val orig = currentEditor.originalBitmap ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(editor = it.editor.copy(isProcessing = true)) }
-            val processed = withContext(Dispatchers.Default) {
-                DocumentProcessor.processPage(
+            val (base, finalPreview) = withContext(Dispatchers.Default) {
+                val cleanBase = DocumentProcessor.processPage(
                     source = orig,
                     corners = currentEditor.corners,
                     filterMode = currentEditor.filterMode,
-                    rotationDegrees = currentEditor.rotationDegrees
+                    rotationDegrees = currentEditor.rotationDegrees,
+                    markups = emptyList()
                 )
+                val marked = if (currentEditor.markups.isEmpty()) {
+                    cleanBase
+                } else {
+                    MarkupRenderer.renderMarkups(cleanBase, currentEditor.markups)
+                }
+                cleanBase to marked
             }
             _uiState.update {
                 it.copy(
                     editor = it.editor.copy(
-                        previewBitmap = processed,
+                        basePreviewBitmap = base,
+                        previewBitmap = finalPreview,
                         isProcessing = false
                     )
                 )
@@ -431,9 +659,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 按高分辨率保存当前编辑页，并选择返回首页或继续拍照。
-     */
     fun saveEditorPage(continueShooting: Boolean) {
         val editor = _uiState.value.editor
         if (editor.originalPath.isBlank()) return
@@ -454,7 +679,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             source = fullOrig,
                             corners = editor.corners,
                             filterMode = editor.filterMode,
-                            rotationDegrees = editor.rotationDegrees
+                            rotationDegrees = editor.rotationDegrees,
+                            markups = editor.markups
                         )
                         try {
                             BitmapUtils.saveJpeg(fullProcessed, procFile, 93)
@@ -473,24 +699,37 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                     corners = editor.corners,
                     filterMode = editor.filterMode,
                     rotationDegrees = editor.rotationDegrees,
+                    markups = editor.markups,
                     version = System.currentTimeMillis()
                 )
 
+                val currentState = _uiState.value
+                val (updatedDocs, targetDocId) = if (editor.existingPageId != null && currentState.activeDocumentId != null) {
+                    val docs = currentState.documents.map { doc ->
+                        if (doc.id == currentState.activeDocumentId) {
+                            doc.copy(
+                                pages = doc.pages.map { if (it.id == pageId) savedPage else it },
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        } else doc
+                    }.sortedByDescending { it.updatedAt }
+                    docs to currentState.activeDocumentId
+                } else {
+                    appendPagesToActiveOrNew(currentState, listOf(savedPage))
+                }
+
                 releaseEditorBitmaps()
-                _uiState.update { state ->
-                    val updatedList = if (editor.existingPageId != null) {
-                        state.pages.map { if (it.id == pageId) savedPage else it }
-                    } else {
-                        state.pages + savedPage
-                    }
-                    state.copy(
-                        pages = updatedList,
-                        screen = if (continueShooting) AppScreen.CAMERA else AppScreen.HOME,
+                _uiState.update {
+                    it.copy(
+                        documents = updatedDocs,
+                        activeDocumentId = targetDocId,
+                        screen = if (continueShooting) AppScreen.CAMERA else AppScreen.DETAIL,
                         editor = EditorState(),
                         isBusy = false,
                         busyMessage = ""
                     )
                 }
+                persistDocuments(updatedDocs)
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -504,22 +743,29 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun discardEditorAndBack() {
-        val editor = _uiState.value.editor
+        val state = _uiState.value
+        val editor = state.editor
         if (editor.existingPageId == null && editor.originalPath.isNotBlank()) {
             File(editor.originalPath).delete()
         }
         val goBackToCamera = editor.fromCamera
+        val hasActive = state.activeDocument != null
         releaseEditorBitmaps()
         _uiState.update {
             it.copy(
-                screen = if (goBackToCamera) AppScreen.CAMERA else AppScreen.HOME,
+                screen = when {
+                    goBackToCamera -> AppScreen.CAMERA
+                    hasActive -> AppScreen.DETAIL
+                    else -> AppScreen.PROJECTS
+                },
                 editor = EditorState()
             )
         }
     }
 
-    fun rotatePageOnHome(pageId: String) {
-        val target = _uiState.value.pages.find { it.id == pageId } ?: return
+    fun rotatePageInActiveDocument(pageId: String) {
+        val doc = _uiState.value.activeDocument ?: return
+        val target = doc.pages.find { it.id == pageId } ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "正在旋转页面...") }
             try {
@@ -535,20 +781,20 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                         bmp.recycle()
                     }
                 }
-                _uiState.update { state ->
-                    state.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        pages = state.pages.map {
-                            if (it.id == pageId) {
-                                it.copy(
-                                    rotationDegrees = nextRotation,
-                                    version = System.currentTimeMillis()
-                                )
-                            } else it
-                        }
-                    )
+                val updatedDocs = _uiState.value.documents.map { d ->
+                    if (d.id == doc.id) {
+                        d.copy(
+                            updatedAt = System.currentTimeMillis(),
+                            pages = d.pages.map { p ->
+                                if (p.id == pageId) {
+                                    p.copy(rotationDegrees = nextRotation, version = System.currentTimeMillis())
+                                } else p
+                            }
+                        )
+                    } else d
                 }
+                _uiState.update { it.copy(documents = updatedDocs, isBusy = false, busyMessage = "") }
+                persistDocuments(updatedDocs)
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -561,78 +807,149 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun movePage(index: Int, delta: Int) {
-        _uiState.update { state ->
-            val targetIndex = index + delta
-            if (index !in state.pages.indices || targetIndex !in state.pages.indices) return@update state
-            val mutable = state.pages.toMutableList()
-            val item = mutable.removeAt(index)
-            mutable.add(targetIndex, item)
-            state.copy(pages = mutable)
+    fun movePageInActiveDocument(index: Int, delta: Int) {
+        val doc = _uiState.value.activeDocument ?: return
+        val targetIndex = index + delta
+        if (index !in doc.pages.indices || targetIndex !in doc.pages.indices) return
+        val mutable = doc.pages.toMutableList()
+        val item = mutable.removeAt(index)
+        mutable.add(targetIndex, item)
+        val updatedDocs = _uiState.value.documents.map { d ->
+            if (d.id == doc.id) d.copy(pages = mutable, updatedAt = System.currentTimeMillis()) else d
         }
+        _uiState.update { it.copy(documents = updatedDocs) }
+        persistDocuments(updatedDocs)
     }
 
-    fun deletePage(pageId: String) {
-        val target = _uiState.value.pages.find { it.id == pageId } ?: return
+    fun deletePageInActiveDocument(pageId: String) {
+        val doc = _uiState.value.activeDocument ?: return
+        val target = doc.pages.find { it.id == pageId } ?: return
         File(target.originalPath).delete()
         File(target.processedPath).delete()
+
+        val remainingPages = doc.pages.filterNot { it.id == pageId }
+        val updatedDocs = if (remainingPages.isEmpty()) {
+            _uiState.value.documents.filterNot { it.id == doc.id }
+        } else {
+            _uiState.value.documents.map { d ->
+                if (d.id == doc.id) d.copy(pages = remainingPages, updatedAt = System.currentTimeMillis()) else d
+            }
+        }
         _uiState.update { state ->
-            state.copy(pages = state.pages.filterNot { it.id == pageId })
+            state.copy(
+                documents = updatedDocs,
+                activeDocumentId = if (remainingPages.isEmpty()) null else state.activeDocumentId,
+                screen = if (remainingPages.isEmpty()) AppScreen.PROJECTS else state.screen
+            )
         }
+        persistDocuments(updatedDocs)
     }
 
-    fun clearAllPages() {
-        _uiState.value.pages.forEach { page ->
-            File(page.originalPath).delete()
-            File(page.processedPath).delete()
-        }
-        _uiState.update { it.copy(pages = emptyList()) }
+    fun defaultTodayDateText(): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
     }
 
-    fun defaultPdfFileName(): String {
-        val formatter = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault())
-        return "扫描文档_${formatter.format(Date())}"
-    }
-
-    fun exportPdf(fileName: String, quality: PdfQuality) {
-        val pages = _uiState.value.pages
-        if (pages.isEmpty()) return
+    fun exportActiveDocument(
+        format: ExportFormat,
+        fileName: String,
+        quality: PdfQuality,
+        watermark: WatermarkConfig
+    ) {
+        val doc = _uiState.value.activeDocument ?: return
+        if (doc.pages.isEmpty()) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在生成无水印 PDF...") }
+            val hint = when (format) {
+                ExportFormat.PDF -> if (watermark.enabled) "正在生成含日期水印 PDF..." else "正在生成无水印 PDF..."
+                ExportFormat.IMAGE -> "正在保存高清图片到相册..."
+            }
+            _uiState.update { it.copy(isBusy = true, busyMessage = hint) }
             try {
-                val result = withContext(Dispatchers.IO) {
-                    PdfExporter.exportToPdf(
-                        context = getApplication(),
-                        pages = pages,
-                        rawFileName = fileName,
-                        quality = quality
-                    )
-                }
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        exportResult = result
-                    )
+                when (format) {
+                    ExportFormat.PDF -> {
+                        val result = withContext(Dispatchers.IO) {
+                            PdfExporter.exportToPdf(
+                                context = getApplication(),
+                                pages = doc.pages,
+                                rawFileName = fileName,
+                                quality = quality,
+                                watermark = watermark
+                            )
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                busyMessage = "",
+                                exportResult = result,
+                                imageExportResult = null
+                            )
+                        }
+                    }
+
+                    ExportFormat.IMAGE -> {
+                        val result = withContext(Dispatchers.IO) {
+                            ImageExporter.exportToImages(
+                                context = getApplication(),
+                                pages = doc.pages,
+                                rawBaseName = fileName,
+                                quality = quality,
+                                watermark = watermark
+                            )
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                busyMessage = "",
+                                exportResult = null,
+                                imageExportResult = result
+                            )
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         isBusy = false,
                         busyMessage = "",
-                        errorMessage = "PDF 导出失败：${t.message ?: "未知错误"}"
+                        errorMessage = "导出失败：${t.message ?: "未知错误"}"
                     )
                 }
             }
         }
     }
 
+    private fun appendPagesToActiveOrNew(
+        state: ScanUiState,
+        newPages: List<ScanPage>
+    ): Pair<List<ScanDocument>, String> {
+        val now = System.currentTimeMillis()
+        val existingId = state.activeDocumentId
+        val existingDoc = state.documents.find { it.id == existingId }
+        return if (existingDoc != null) {
+            val updated = state.documents.map { doc ->
+                if (doc.id == existingDoc.id) {
+                    doc.copy(pages = doc.pages + newPages, updatedAt = now)
+                } else doc
+            }.sortedByDescending { it.updatedAt }
+            updated to existingDoc.id
+        } else {
+            val title = "扫描文档_${SimpleDateFormat("MMdd_HHmm", Locale.getDefault()).format(Date(now))}"
+            val newDoc = ScanDocument(
+                id = UUID.randomUUID().toString(),
+                title = title,
+                createdAt = now,
+                updatedAt = now,
+                pages = newPages
+            )
+            (listOf(newDoc) + state.documents) to newDoc.id
+        }
+    }
+
     private fun releaseEditorBitmaps() {
-        // 由 Compose 引用的状态 Bitmap 交给 GC 安全回收，避免界面重组期间触发 recycled bitmap 异常
         _uiState.update {
             it.copy(
                 editor = it.editor.copy(
+                    basePreviewBitmap = null,
                     previewBitmap = null,
                     originalBitmap = null
                 )

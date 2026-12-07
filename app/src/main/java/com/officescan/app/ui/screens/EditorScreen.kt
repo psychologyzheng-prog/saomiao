@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Crop
@@ -67,6 +68,7 @@ fun EditorScreen(
     onBackToCrop: () -> Unit,
     onSelectFilter: (FilterMode) -> Unit,
     onRotate: () -> Unit,
+    onOpenAnnotate: () -> Unit,
     onSave: (continueShooting: Boolean) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -101,9 +103,9 @@ fun EditorScreen(
             }
 
             Text(
-                text = if (editor.step == EditorStep.CROP) "拖动四角对齐纸张" else "画面强化预览",
+                text = if (editor.step == EditorStep.CROP) "拖动四角对齐" else "强化预览",
                 color = Color.White,
-                fontSize = 17.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f)
             )
@@ -122,11 +124,15 @@ fun EditorScreen(
                 )
             } else {
                 TopSmallAction(
+                    icon = Icons.Rounded.Brush,
+                    label = if (editor.markups.isNotEmpty()) "标注(${editor.markups.size})" else "批注/打码",
+                    onClick = onOpenAnnotate
+                )
+                TopSmallAction(
                     icon = Icons.Rounded.Crop,
                     label = "调边",
                     onClick = onBackToCrop
                 )
-                Spacer(Modifier.width(4.dp))
                 TopSmallAction(
                     icon = Icons.Rounded.RotateRight,
                     label = "旋转",
@@ -336,7 +342,7 @@ private fun TopSmallAction(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .padding(horizontal = 7.dp, vertical = 8.dp)
     ) {
         Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(4.dp))

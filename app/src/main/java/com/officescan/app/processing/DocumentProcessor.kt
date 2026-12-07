@@ -3,6 +3,7 @@ package com.officescan.app.processing
 import android.graphics.Bitmap
 import com.officescan.app.model.DocumentCorners
 import com.officescan.app.model.FilterMode
+import com.officescan.app.model.MarkupStroke
 import com.officescan.app.model.NormalizedPoint
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -488,13 +489,14 @@ object DocumentProcessor {
     }
 
     /**
-     * 执行透视拉直、旋转并应用画面强化滤镜，返回全新 Bitmap。
+     * 执行透视拉直、画面强化、旋转，并按需烘焙手写批注与马赛克，返回全新 Bitmap。
      */
     fun processPage(
         source: Bitmap,
         corners: DocumentCorners,
         filterMode: FilterMode,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        markups: List<MarkupStroke> = emptyList()
     ): Bitmap {
         val warped = warpPerspective(source, corners)
         val enhanced = try {
@@ -506,11 +508,18 @@ object DocumentProcessor {
         }
 
         val normalizedRot = ((rotationDegrees % 360) + 360) % 360
-        if (normalizedRot == 0) return enhanced
+        val oriented = if (normalizedRot == 0) {
+            enhanced
+        } else {
+            val rotated = BitmapUtils.rotateBitmap(enhanced, normalizedRot)
+            if (rotated !== enhanced) enhanced.recycle()
+            rotated
+        }
 
-        val rotated = BitmapUtils.rotateBitmap(enhanced, normalizedRot)
-        if (rotated !== enhanced) enhanced.recycle()
-        return rotated
+        if (markups.isEmpty()) return oriented
+        val marked = MarkupRenderer.renderMarkups(oriented, markups)
+        if (marked !== oriented) oriented.recycle()
+        return marked
     }
 
     /**
@@ -612,13 +621,14 @@ object DocumentProcessor {
     }
 
     /**
-     * 彩色增强（办公王牌滤镜）：去阴影、提白底，完整保留红公章与蓝字。
+     * 彩色增强（办公王牌滤镜）：强力去硬边阴影、纸底漂白至纯白，同时保留红公章与浅铅笔批注。
      */
     private fun enhanceColorDocument(bgr: Mat, outRgba: Mat) {
         val channels = ArrayList<Mat>(3)
         val normalizedChannels = ArrayList<Mat>(3)
         val merged = Mat()
-        val lut = buildToneCurveLut(blackPoint = 24.0, whitePoint = 232.0, gamma = 0.92)
+        // whitePoint=218 将去阴影后残余的极淡灰底统一漂成纯白 #FFFFFF，gamma=1.05 略微加深浅铅笔手写字迹
+        val lut = buildToneCurveLut(blackPoint = 26.0, whitePoint = 218.0, gamma = 1.05)
         val curved = Mat()
         val sharpened = Mat()
 
@@ -629,7 +639,7 @@ object DocumentProcessor {
             }
             Core.merge(normalizedChannels, merged)
             Core.LUT(merged, lut, curved)
-            applyUnsharpMask(curved, sharpened, amount = 0.45, sigma = 1.2)
+            applyUnsharpMask(curved, sharpened, amount = 0.55, sigma = 1.1)
             Imgproc.cvtColor(sharpened, outRgba, Imgproc.COLOR_BGR2RGBA)
         } finally {
             channels.forEach { it.release() }
@@ -649,7 +659,7 @@ object DocumentProcessor {
         val shadowFree = Mat()
         val denoised = Mat()
         val sharpened = Mat()
-        val lut = buildToneCurveLut(blackPoint = 115.0, whitePoint = 212.0, gamma = 1.15)
+        val lut = buildToneCurveLut(blackPoint = 110.0, whitePoint = 205.0, gamma = 1.2)
         val finalGray = Mat()
 
         try {
@@ -660,8 +670,8 @@ object DocumentProcessor {
             } finally {
                 norm.release()
             }
-            Imgproc.GaussianBlur(shadowFree, denoised, Size(3.0, 3.0), 0.6)
-            applyUnsharpMask(denoised, sharpened, amount = 0.65, sigma = 1.0)
+            Imgproc.GaussianBlur(shadowFree, denoised, Size(3.0, 3.0), 0.55)
+            applyUnsharpMask(denoised, sharpened, amount = 0.7, sigma = 1.0)
             Core.LUT(sharpened, lut, finalGray)
             Imgproc.cvtColor(finalGray, outRgba, Imgproc.COLOR_GRAY2RGBA)
         } finally {
@@ -675,12 +685,12 @@ object DocumentProcessor {
     }
 
     /**
-     * 文档灰度：去阴影 + 适度对比度拉伸 + 轻锐化。
+     * 文档灰度：强力去阴影 + 适度对比度拉伸 + 轻锐化。
      */
     private fun enhanceGrayscaleDocument(bgr: Mat, outRgba: Mat) {
         val gray = Mat()
         val sharpened = Mat()
-        val lut = buildToneCurveLut(blackPoint = 30.0, whitePoint = 235.0, gamma = 0.96)
+        val lut = buildToneCurveLut(blackPoint = 28.0, whitePoint = 220.0, gamma = 1.05)
         val curved = Mat()
 
         try {
@@ -688,7 +698,7 @@ object DocumentProcessor {
             val norm = removeShadowSingleChannel(gray)
             try {
                 Core.LUT(norm, lut, curved)
-                applyUnsharpMask(curved, sharpened, amount = 0.38, sigma = 1.1)
+                applyUnsharpMask(curved, sharpened, amount = 0.45, sigma = 1.05)
                 Imgproc.cvtColor(sharpened, outRgba, Imgproc.COLOR_GRAY2RGBA)
             } finally {
                 norm.release()
@@ -701,24 +711,33 @@ object DocumentProcessor {
         }
     }
 
+    /**
+     * 商业级局部去阴影算法（专克硬边手机阴影与纸面折痕暗带）：
+     * 1. 缩放至 1/2 尺寸保持阴影边界精度
+     * 2. 使用 MORPH_CLOSE（先膨胀抹掉文字笔画，再腐蚀把阴影边界缩回原位，彻底避免亮区渗进阴影产生灰晕）
+     * 3. 保边中值滤波 + 轻高斯平滑，紧贴硬边阴影轮廓
+     * 4. 原图 / 背景光照图 * 255，将整片暗影还原为均匀白底
+     */
     private fun removeShadowSingleChannel(channel: Mat): Mat {
-        val smallW = (channel.cols() / 4).coerceAtLeast(32)
-        val smallH = (channel.rows() / 4).coerceAtLeast(32)
+        val smallW = (channel.cols() / 2).coerceAtLeast(64)
+        val smallH = (channel.rows() / 2).coerceAtLeast(64)
 
         val small = Mat()
-        val dilated = Mat()
+        val closed = Mat()
+        val medianBg = Mat()
         val bgSmall = Mat()
         val bgFull = Mat()
         val chFloat = Mat()
         val bgFloat = Mat()
         val divided = Mat()
         val result = Mat()
-        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0))
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(19.0, 19.0))
 
         try {
             Imgproc.resize(channel, small, Size(smallW.toDouble(), smallH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            Imgproc.dilate(small, dilated, kernel)
-            Imgproc.GaussianBlur(dilated, bgSmall, Size(21.0, 21.0), 0.0)
+            Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel)
+            Imgproc.medianBlur(closed, medianBg, 11)
+            Imgproc.GaussianBlur(medianBg, bgSmall, Size(5.0, 5.0), 0.0)
             Imgproc.resize(bgSmall, bgFull, channel.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
 
             channel.convertTo(chFloat, CvType.CV_32F)
@@ -729,7 +748,8 @@ object DocumentProcessor {
             return result
         } finally {
             small.release()
-            dilated.release()
+            closed.release()
+            medianBg.release()
             bgSmall.release()
             bgFull.release()
             chFloat.release()
