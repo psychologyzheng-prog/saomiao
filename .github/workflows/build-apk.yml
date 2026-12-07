@@ -1,0 +1,41 @@
+name: 自动打包安卓 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: 编译可直接安装的 APK（适配小米 14 Pro arm64）
+        run: gradle assembleDebug --no-daemon
+
+      - name: 重命名 APK 方便识别
+        run: cp app/build/outputs/apk/debug/app-debug.apk 简扫PDF-arm64.apk
+
+      - name: 上传 APK 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: 简扫PDF-APK
+          path: 简扫PDF-arm64.apk
+          retention-days: 30
