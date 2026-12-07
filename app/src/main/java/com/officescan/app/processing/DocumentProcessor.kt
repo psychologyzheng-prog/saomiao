@@ -95,8 +95,8 @@ object DocumentProcessor {
             val aChannel = labChannels[1]
             val bChannel = labChannels[2]
 
-            // 白纸显著性图：白纸高亮度(L) + 极低饱和度(S)，能将白纸从浅黄木桌、彩桌、深桌中强烈分离出来
-            Core.addWeighted(lChannel, 1.0, sChannel, -1.8, 0.0, paperScore)
+            // 白纸显著性图：提高饱和度惩罚权重（L - 2.2*S），让暖黄木桌接近 0、纯白纸接近 180+，彻底杜绝把木桌当成白纸
+            Core.addWeighted(lChannel, 1.0, sChannel, -2.2, 0.0, paperScore)
 
             val imgW = resized.cols()
             val imgH = resized.rows()
@@ -174,7 +174,9 @@ object DocumentProcessor {
             }
 
             val best = candidates.maxByOrNull { it.score } ?: return null
-            return toNormalizedCorners(best.points, imgW.toFloat(), imgH.toFloat())
+            val rawCorners = toNormalizedCorners(best.points, imgW.toFloat(), imgH.toFloat())
+            // 正式裁切时向内微收 0.6%，干净切掉纸张边缘 2~3 像素的暗影边线
+            return if (fastMode) rawCorners else insetCornersSlightly(rawCorners, 0.006f)
         } catch (_: Throwable) {
             return null
         } finally {
@@ -345,26 +347,25 @@ object DocumentProcessor {
         val quadArea = computeQuadArea(ordered)
         val imageArea = imgW.toDouble() * imgH.toDouble()
         val areaRatio = quadArea / imageArea
-        if (areaRatio < 0.08 || areaRatio > 0.95) return -1.0
+        if (areaRatio < 0.08 || areaRatio > 0.90) return -1.0
 
-        // 剔除紧贴整个画幅四边的假框（说明框住了整张照片而不是纸张）
-        val edgeMarginX = imgW * 0.015
-        val edgeMarginY = imgH * 0.015
-        val touchesAllFourEdges =
-            ordered.any { it.x <= edgeMarginX } &&
-                ordered.any { it.x >= imgW - edgeMarginX } &&
-                ordered.any { it.y <= edgeMarginY } &&
-                ordered.any { it.y >= imgH - edgeMarginY }
-        if (touchesAllFourEdges && areaRatio > 0.88) return -1.0
+        // 严格剔除贴着画面边缘的整张桌面假框（3 个以上角点紧贴画幅边缘时直接淘汰）
+        val edgeMarginX = imgW * 0.02
+        val edgeMarginY = imgH * 0.02
+        val borderCornerCount = ordered.count { pt ->
+            pt.x <= edgeMarginX || pt.x >= imgW - edgeMarginX ||
+                pt.y <= edgeMarginY || pt.y >= imgH - edgeMarginY
+        }
+        if (borderCornerCount >= 3 && areaRatio > 0.72) return -1.0
 
-        // 检查四个内角都在合理透视范围内（55° ~ 125°）
+        // 检查四个内角都在合理透视范围内（58° ~ 122°）
         var anglePenalty = 0.0
         for (i in 0 until 4) {
             val prev = ordered[(i + 3) % 4]
             val curr = ordered[i]
             val next = ordered[(i + 1) % 4]
             val angle = cornerAngleDegrees(prev, curr, next)
-            if (angle < 55.0 || angle > 125.0) return -1.0
+            if (angle < 58.0 || angle > 122.0) return -1.0
             anglePenalty += kotlin.math.abs(angle - 90.0)
         }
 
@@ -377,37 +378,39 @@ object DocumentProcessor {
         val avgH = (leftH + rightH) * 0.5
         if (min(avgW, avgH) < 40.0) return -1.0
         val aspect = max(avgW, avgH) / min(avgW, avgH)
-        if (aspect > 2.6) return -1.0
+        if (aspect > 2.5) return -1.0
 
-        // 对边长度比例校验（透视变形通常不会超过 1.7 倍）
+        // 对边长度比例校验（透视变形通常不会超过 1.65 倍）
         val wRatio = max(topW, botW) / min(topW, botW).coerceAtLeast(1.0)
         val hRatio = max(leftH, rightH) / min(leftH, rightH).coerceAtLeast(1.0)
-        if (wRatio > 1.7 || hRatio > 1.7) return -1.0
+        if (wRatio > 1.65 || hRatio > 1.65) return -1.0
 
-        // 采样纸张内部 vs 纸张外部的白纸得分差，精准挑出真正的文件区域
-        val contrastScore = samplePaperContrast(ordered, paperScore, imgW, imgH)
+        // 采样纸张内部白度 & 内外白度差：大幅拉高白纸权重，让真正的纸张远超木桌背景
+        val (insideMean, contrastScore) = samplePaperStats(ordered, paperScore, imgW, imgH)
+        if (contrastScore < 6.0 && insideMean < 70.0) return -1.0
 
-        // 综合评分：面积权重 + 纸张内外对比度 + 角度规整度 + 居中加分
         val centerX = ordered.map { it.x }.average()
         val centerY = ordered.map { it.y }.average()
         val centerDist = hypot((centerX - imgW * 0.5) / imgW, (centerY - imgH * 0.5) / imgH)
-        val centerBonus = (1.0 - centerDist).coerceIn(0.0, 1.0) * 25.0
-        val angleScore = (1.0 - (anglePenalty / 140.0)).coerceIn(0.0, 1.0) * 30.0
-        val areaScore = (areaRatio.coerceAtMost(0.80) / 0.80) * 45.0
-        val contrastBonus = contrastScore.coerceIn(-20.0, 160.0) * 0.75
+        val centerBonus = (1.0 - centerDist).coerceIn(0.0, 1.0) * 20.0
+        val angleScore = (1.0 - (anglePenalty / 128.0)).coerceIn(0.0, 1.0) * 32.0
+        val areaScore = (areaRatio.coerceAtMost(0.75) / 0.75) * 30.0
+        val whitenessBonus = insideMean.coerceIn(0.0, 220.0) * 0.45
+        val contrastBonus = contrastScore.coerceIn(-30.0, 180.0) * 1.65
+        val borderPenalty = borderCornerCount * 18.0
 
-        return areaScore + angleScore + centerBonus + contrastBonus
+        return areaScore + angleScore + centerBonus + whitenessBonus + contrastBonus - borderPenalty
     }
 
     /**
-     * 比较四边形内部 9 个点与四条边外侧 8 个点的「白纸显著性」均值差。
+     * 采样四边形内部 9 个点与四边外侧 8 个点的「白纸显著性」均值，返回 (内部均值, 内外差值)。
      */
-    private fun samplePaperContrast(
+    private fun samplePaperStats(
         ordered: Array<Point>,
         paperScore: Mat,
         imgW: Int,
         imgH: Int
-    ): Double {
+    ): Pair<Double, Double> {
         fun bilinear(u: Double, v: Double): Point {
             val topX = ordered[0].x * (1 - u) + ordered[1].x * u
             val topY = ordered[0].y * (1 - u) + ordered[1].y * u
@@ -431,17 +434,35 @@ object DocumentProcessor {
         }
         val outsideSamples = ArrayList<Double>(8)
         val outsideCoords = listOf(
-            0.3 to -0.07, 0.7 to -0.07,
-            0.3 to 1.07, 0.7 to 1.07,
-            -0.07 to 0.3, -0.07 to 0.7,
-            1.07 to 0.3, 1.07 to 0.7
+            0.3 to -0.06, 0.7 to -0.06,
+            0.3 to 1.06, 0.7 to 1.06,
+            -0.06 to 0.3, -0.06 to 0.7,
+            1.06 to 0.3, 1.06 to 0.7
         )
         for ((u, v) in outsideCoords) {
             sampleAt(bilinear(u, v))?.let { outsideSamples.add(it) }
         }
 
-        if (insideSamples.isEmpty() || outsideSamples.isEmpty()) return 0.0
-        return insideSamples.average() - outsideSamples.average()
+        if (insideSamples.isEmpty() || outsideSamples.isEmpty()) return 0.0 to 0.0
+        val insideMean = insideSamples.average()
+        val outsideMean = outsideSamples.average()
+        return insideMean to (insideMean - outsideMean)
+    }
+
+    private fun insetCornersSlightly(corners: DocumentCorners, fraction: Float): DocumentCorners {
+        val pts = corners.toList()
+        val cx = pts.map { it.x }.average().toFloat()
+        val cy = pts.map { it.y }.average().toFloat()
+        fun pullIn(p: NormalizedPoint) = NormalizedPoint(
+            x = (p.x + (cx - p.x) * fraction).coerceIn(0f, 1f),
+            y = (p.y + (cy - p.y) * fraction).coerceIn(0f, 1f)
+        )
+        return DocumentCorners(
+            topLeft = pullIn(corners.topLeft),
+            topRight = pullIn(corners.topRight),
+            bottomRight = pullIn(corners.bottomRight),
+            bottomLeft = pullIn(corners.bottomLeft)
+        )
     }
 
     private fun computeQuadArea(ordered: Array<Point>): Double {

@@ -15,6 +15,8 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -81,7 +83,8 @@ import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import kotlin.math.max
+import kotlin.math.hypot
+import kotlin.math.min
 
 private enum class LightMode(val label: String) {
     OFF("关灯"),
@@ -151,9 +154,10 @@ fun CameraScreen(
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
 
+    // 采用 FIT_CENTER + 4:3 视野，确保所见即所得（不再在 20:9 屏幕上裁切左右画面，且追踪框 1:1 精准贴合）
     val previewView = remember {
         PreviewView(context).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+            scaleType = PreviewView.ScaleType.FIT_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
@@ -191,27 +195,36 @@ fun CameraScreen(
         var boundProvider: ProcessCameraProvider? = null
         var lastAnalyzedMs = 0L
         var missCount = 0
+        var pendingJumpCorners: DocumentCorners? = null
+
+        val ratio43Selector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
 
         cameraProviderFuture.addListener({
             try {
                 val provider = cameraProviderFuture.get()
                 boundProvider = provider
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
+
+                val preview = Preview.Builder()
+                    .setResolutionSelector(ratio43Selector)
+                    .build()
+                    .also { it.surfaceProvider = previewView.surfaceProvider }
+
                 val imageCapture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setResolutionSelector(ratio43Selector)
                     .build()
 
-                // 实时文档边缘追踪（节流至约 4~5 fps，省电流畅）
                 val imageAnalysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(ratio43Selector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
                 imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
                         val now = System.currentTimeMillis()
-                        if (now - lastAnalyzedMs < 220L) return@setAnalyzer
+                        if (now - lastAnalyzedMs < 200L) return@setAnalyzer
                         lastAnalyzedMs = now
 
                         val rawBmp = imageProxy.toBitmap()
@@ -236,9 +249,28 @@ fun CameraScreen(
                             if (detected != null) {
                                 missCount = 0
                                 val prev = liveDetection?.corners
-                                val smoothed = if (prev != null) smoothCorners(prev, detected, 0.45f) else detected
-                                liveDetection = LiveDetectionFrame(smoothed, w, h)
+                                if (prev == null) {
+                                    pendingJumpCorners = null
+                                    liveDetection = LiveDetectionFrame(detected, w, h)
+                                } else {
+                                    val delta = averageCornerDelta(prev, detected)
+                                    if (delta > 0.14f) {
+                                        // 防止单帧误检导致绿框剧烈跳动：连续 2 帧确认大幅移动后才切换
+                                        val pending = pendingJumpCorners
+                                        if (pending != null && averageCornerDelta(pending, detected) < 0.08f) {
+                                            pendingJumpCorners = null
+                                            liveDetection = LiveDetectionFrame(detected, w, h)
+                                        } else {
+                                            pendingJumpCorners = detected
+                                        }
+                                    } else {
+                                        pendingJumpCorners = null
+                                        val smoothed = smoothCorners(prev, detected, 0.42f)
+                                        liveDetection = LiveDetectionFrame(smoothed, w, h)
+                                    }
+                                }
                             } else {
+                                pendingJumpCorners = null
                                 missCount++
                                 if (missCount >= 3) {
                                     liveDetection = null
@@ -246,7 +278,7 @@ fun CameraScreen(
                             }
                         }
                     } catch (_: Throwable) {
-                        // 单帧异常忽略，不影响正常取景
+                        // 忽略单帧异常
                     } finally {
                         imageProxy.close()
                     }
@@ -274,94 +306,12 @@ fun CameraScreen(
         }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        AndroidView(
-            factory = {
-                previewView.apply {
-                    setOnTouchListener { v, event ->
-                        if (event.action == MotionEvent.ACTION_UP) {
-                            val point = meteringPointFactory.createPoint(event.x, event.y)
-                            val action = FocusMeteringAction.Builder(point)
-                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
-                                .build()
-                            cameraRef?.cameraControl?.startFocusAndMetering(action)
-                            focusRingPoint = Offset(event.x, event.y)
-                            v.performClick()
-                        }
-                        true
-                    }
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // 实时文档追踪框 + 辅助角标 + 点击对焦环
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val frame = liveDetection
-            if (frame != null && frame.sourceWidth > 0 && frame.sourceHeight > 0) {
-                // 按 PreviewView.ScaleType.FILL_CENTER 精确映射坐标
-                val scale = max(size.width / frame.sourceWidth, size.height / frame.sourceHeight)
-                val scaledW = frame.sourceWidth * scale
-                val scaledH = frame.sourceHeight * scale
-                val offsetX = (size.width - scaledW) / 2f
-                val offsetY = (size.height - scaledH) / 2f
-
-                val pts = frame.corners.toList().map { pt ->
-                    Offset(
-                        x = offsetX + pt.x * scaledW,
-                        y = offsetY + pt.y * scaledH
-                    )
-                }
-                val quadPath = Path().apply {
-                    moveTo(pts[0].x, pts[0].y)
-                    lineTo(pts[1].x, pts[1].y)
-                    lineTo(pts[2].x, pts[2].y)
-                    lineTo(pts[3].x, pts[3].y)
-                    close()
-                }
-                drawPath(path = quadPath, color = Color(0xFF00C46B).copy(alpha = 0.16f))
-                drawPath(
-                    path = quadPath,
-                    color = Color(0xFF00E676),
-                    style = Stroke(width = 2.8.dp.toPx())
-                )
-                pts.forEach { corner ->
-                    drawCircle(color = Color.White, radius = 6.dp.toPx(), center = corner)
-                    drawCircle(color = Color(0xFF00C46B), radius = 3.5.dp.toPx(), center = corner)
-                }
-            } else {
-                // 未锁定纸张时显示柔和的居中对齐角标
-                val padX = size.width * 0.09f
-                val padY = size.height * 0.16f
-                val cornerLen = 28.dp.toPx()
-                val stroke = 2.dp.toPx()
-                val guideColor = Color.White.copy(alpha = 0.48f)
-
-                drawLine(guideColor, Offset(padX, padY), Offset(padX + cornerLen, padY), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(padX, padY), Offset(padX, padY + cornerLen), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX - cornerLen, padY), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX, padY + cornerLen), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX + cornerLen, size.height - padY), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX - cornerLen, size.height - padY), stroke, StrokeCap.Round)
-                drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
-            }
-
-            focusRingPoint?.let { pt ->
-                drawCircle(
-                    color = Color(0xFFFFD60A),
-                    radius = 32.dp.toPx(),
-                    center = pt,
-                    style = Stroke(width = 2.dp.toPx())
-                )
-            }
-        }
-
-        // 顶部栏
+        // 顶部控制条（独立于取景画面，不遮挡文档顶部边缘）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -373,20 +323,20 @@ fun CameraScreen(
             IconButton(
                 onClick = onBack,
                 modifier = Modifier
-                    .size(42.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.45f))
+                    .background(Color.White.copy(alpha = 0.14f))
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "返回", tint = Color.White)
             }
 
             val locked = liveDetection != null
             Surface(
-                color = if (locked) Color(0xFF00A859).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.5f),
+                color = if (locked) Color(0xFF00A859) else Color.White.copy(alpha = 0.14f),
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Text(
-                    text = if (locked) "已自动锁定纸张，点击拍照即可" else "请将文件完整放入画面",
+                    text = if (locked) "已自动锁定纸张，点击拍照" else "请将整张纸完整放入画面",
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = if (locked) FontWeight.Medium else FontWeight.Normal,
@@ -402,11 +352,11 @@ fun CameraScreen(
                         LightMode.FLASH -> LightMode.OFF
                     }
                 },
-                color = if (lightMode == LightMode.OFF) Color.Black.copy(alpha = 0.45f) else PrimaryBlue,
+                color = if (lightMode == LightMode.OFF) Color.White.copy(alpha = 0.14f) else PrimaryBlue,
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -425,104 +375,197 @@ fun CameraScreen(
             }
         }
 
-        // 底部拍摄控制栏
+        // 中间完整 4:3 所见即所得取景框
         Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
+                .weight(1f)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.62f))
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 22.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onPickFromGallery() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhotoLibrary,
-                        contentDescription = "相册导入",
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text("相册", color = Color.White, fontSize = 12.sp)
-                }
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(CircleShape)
-                        .border(4.dp, Color.White, CircleShape)
-                        .clickable(enabled = !isCapturing) {
-                            val capture = imageCaptureRef ?: return@clickable
-                            isCapturing = true
-                            val outFile = File(
-                                BitmapUtils.getCapturesDir(context),
-                                "cap_${System.currentTimeMillis()}.jpg"
-                            )
-                            val options = ImageCapture.OutputFileOptions.Builder(outFile).build()
-                            capture.takePicture(
-                                options,
-                                ContextCompat.getMainExecutor(context),
-                                object : ImageCapture.OnImageSavedCallback {
-                                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                                        isCapturing = false
-                                        onPhotoCaptured(outFile)
-                                    }
-
-                                    override fun onError(exception: ImageCaptureException) {
-                                        isCapturing = false
-                                        onError("拍照失败：${exception.message ?: "请重试"}")
-                                    }
-                                }
-                            )
+            AndroidView(
+                factory = {
+                    previewView.apply {
+                        setOnTouchListener { v, event ->
+                            if (event.action == MotionEvent.ACTION_UP) {
+                                val point = meteringPointFactory.createPoint(event.x, event.y)
+                                val action = FocusMeteringAction.Builder(point)
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                                cameraRef?.cameraControl?.startFocusAndMetering(action)
+                                focusRingPoint = Offset(event.x, event.y)
+                                v.performClick()
+                            }
+                            true
                         }
-                ) {
-                    if (isCapturing) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(60.dp)
-                                .clip(CircleShape)
-                                .background(Color.White)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val frame = liveDetection
+                if (frame != null && frame.sourceWidth > 0 && frame.sourceHeight > 0) {
+                    // 与 PreviewView.ScaleType.FIT_CENTER 1:1 像素对齐
+                    val scale = min(size.width / frame.sourceWidth, size.height / frame.sourceHeight)
+                    val scaledW = frame.sourceWidth * scale
+                    val scaledH = frame.sourceHeight * scale
+                    val offsetX = (size.width - scaledW) / 2f
+                    val offsetY = (size.height - scaledH) / 2f
+
+                    val pts = frame.corners.toList().map { pt ->
+                        Offset(
+                            x = offsetX + pt.x * scaledW,
+                            y = offsetY + pt.y * scaledH
                         )
                     }
-                }
-
-                if (scannedCount > 0) {
-                    Surface(
-                        onClick = onBack,
-                        color = PrimaryBlue,
-                        shape = RoundedCornerShape(22.dp)
-                    ) {
-                        Text(
-                            text = "已扫 $scannedCount 页",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
+                    val quadPath = Path().apply {
+                        moveTo(pts[0].x, pts[0].y)
+                        lineTo(pts[1].x, pts[1].y)
+                        lineTo(pts[2].x, pts[2].y)
+                        lineTo(pts[3].x, pts[3].y)
+                        close()
+                    }
+                    // 极淡内部高亮（不染绿画面）+ 清晰亮绿细框
+                    drawPath(path = quadPath, color = Color(0xFF00E676).copy(alpha = 0.06f))
+                    drawPath(
+                        path = quadPath,
+                        color = Color(0xFF00E676),
+                        style = Stroke(width = 2.6.dp.toPx())
+                    )
+                    pts.forEach { corner ->
+                        drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = corner)
+                        drawCircle(color = Color(0xFF00C46B), radius = 3.2.dp.toPx(), center = corner)
                     }
                 } else {
-                    Spacer(Modifier.width(72.dp))
+                    val padX = size.width * 0.10f
+                    val padY = size.height * 0.10f
+                    val cornerLen = 26.dp.toPx()
+                    val stroke = 2.dp.toPx()
+                    val guideColor = Color.White.copy(alpha = 0.45f)
+
+                    drawLine(guideColor, Offset(padX, padY), Offset(padX + cornerLen, padY), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(padX, padY), Offset(padX, padY + cornerLen), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX - cornerLen, padY), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX, padY + cornerLen), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX + cornerLen, size.height - padY), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX - cornerLen, size.height - padY), stroke, StrokeCap.Round)
+                    drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
+                }
+
+                focusRingPoint?.let { pt ->
+                    drawCircle(
+                        color = Color(0xFFFFD60A),
+                        radius = 30.dp.toPx(),
+                        center = pt,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
                 }
             }
         }
+
+        // 底部拍摄控制栏（独立区域，不遮挡文件底部）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black)
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onPickFromGallery() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = "相册导入",
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("相册", color = Color.White, fontSize = 12.sp)
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(74.dp)
+                    .clip(CircleShape)
+                    .border(4.dp, Color.White, CircleShape)
+                    .clickable(enabled = !isCapturing) {
+                        val capture = imageCaptureRef ?: return@clickable
+                        isCapturing = true
+                        val outFile = File(
+                            BitmapUtils.getCapturesDir(context),
+                            "cap_${System.currentTimeMillis()}.jpg"
+                        )
+                        val options = ImageCapture.OutputFileOptions.Builder(outFile).build()
+                        capture.takePicture(
+                            options,
+                            ContextCompat.getMainExecutor(context),
+                            object : ImageCapture.OnImageSavedCallback {
+                                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                                    isCapturing = false
+                                    onPhotoCaptured(outFile)
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {
+                                    isCapturing = false
+                                    onError("拍照失败：${exception.message ?: "请重试"}")
+                                }
+                            }
+                        )
+                    }
+            ) {
+                if (isCapturing) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(30.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(58.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                    )
+                }
+            }
+
+            if (scannedCount > 0) {
+                Surface(
+                    onClick = onBack,
+                    color = PrimaryBlue,
+                    shape = RoundedCornerShape(22.dp)
+                ) {
+                    Text(
+                        text = "已扫 $scannedCount 页",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            } else {
+                Spacer(Modifier.width(72.dp))
+            }
+        }
     }
+}
+
+private fun averageCornerDelta(a: DocumentCorners, b: DocumentCorners): Float {
+    val la = a.toList()
+    val lb = b.toList()
+    var sum = 0f
+    for (i in 0 until 4) {
+        sum += hypot(la[i].x - lb[i].x, la[i].y - lb[i].y)
+    }
+    return sum / 4f
 }
 
 private fun smoothCorners(
