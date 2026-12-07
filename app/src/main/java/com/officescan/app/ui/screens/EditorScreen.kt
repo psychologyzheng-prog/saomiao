@@ -86,8 +86,8 @@ fun EditorScreen(
         ) {
             IconButton(
                 onClick = {
-                    if (editor.step == EditorStep.ENHANCE && editor.existingPageId == null) {
-                        onBackToCrop()
+                    if (editor.step == EditorStep.CROP && editor.previewBitmap != null) {
+                        onProceedToEnhance()
                     } else {
                         onCancel()
                     }

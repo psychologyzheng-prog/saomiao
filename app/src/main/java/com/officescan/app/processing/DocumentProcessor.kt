@@ -8,48 +8,70 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
+import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
  * 纯离线文档处理引擎（基于 OpenCV）：
- * 1. 自动识别文档四角
+ * 1. 多策略融合自动识别文档四角（专克浅木桌、深色桌、彩色桌及轻微卷角）
  * 2. 透视变换拉直裁切
  * 3. 四档办公画面强化（重点优化去阴影与保留红公章）
  */
 object DocumentProcessor {
 
-    private const val DETECTION_MAX_EDGE = 720.0
+    private const val DETECTION_MAX_EDGE = 640.0
+    private const val FAST_DETECTION_MAX_EDGE = 420.0
     private const val WARP_MAX_EDGE = 2400.0
 
+    private data class QuadCandidate(
+        val points: Array<Point>,
+        val score: Double
+    )
+
     /**
-     * 自动识别文档四个角点（返回归一化坐标）。若未能稳定检测到矩形，返回默认安全内缩框。
+     * 自动识别文档四个角点（返回归一化坐标）。若未能检测到纸张，返回默认安全内缩框。
      */
     fun detectDocumentCorners(source: Bitmap): DocumentCorners {
+        return detectDocumentCornersOrNull(source, fastMode = false) ?: DocumentCorners.DEFAULT_INSET
+    }
+
+    /**
+     * 自动识别文档四个角点；若画面中没有明显文档，返回 null（供实时取景框判断锁定状态）。
+     */
+    fun detectDocumentCornersOrNull(source: Bitmap, fastMode: Boolean = false): DocumentCorners? {
         val rgba = Mat()
         val resized = Mat()
         val bgr = Mat()
-        val gray = Mat()
-        val blurred = Mat()
-        val edged = Mat()
-        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+        val smoothBgr = Mat()
+        val hsv = Mat()
+        val lab = Mat()
+        val hsvChannels = ArrayList<Mat>(3)
+        val labChannels = ArrayList<Mat>(3)
+        val paperScore = Mat()
 
         try {
             Utils.bitmapToMat(source, rgba)
-            val scale = minOf(1.0, DETECTION_MAX_EDGE / max(rgba.cols(), rgba.rows()))
+            val maxEdge = if (fastMode) FAST_DETECTION_MAX_EDGE else DETECTION_MAX_EDGE
+            val scale = minOf(1.0, maxEdge / max(rgba.cols(), rgba.rows()))
             if (scale < 1.0) {
                 Imgproc.resize(
                     rgba,
                     resized,
-                    Size((rgba.cols() * scale).roundToInt().toDouble(), (rgba.rows() * scale).roundToInt().toDouble()),
+                    Size(
+                        (rgba.cols() * scale).roundToInt().toDouble(),
+                        (rgba.rows() * scale).roundToInt().toDouble()
+                    ),
                     0.0,
                     0.0,
                     Imgproc.INTER_AREA
@@ -59,51 +81,389 @@ object DocumentProcessor {
             }
 
             Imgproc.cvtColor(resized, bgr, Imgproc.COLOR_RGBA2BGR)
-            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+            // 中值滤波能有效抹平木桌纹理与文档小字，同时保留锐利的纸张直边
+            val blurKernel = if (fastMode) 7 else 9
+            Imgproc.medianBlur(bgr, smoothBgr, blurKernel)
 
-            val imageArea = resized.cols().toDouble() * resized.rows().toDouble()
+            Imgproc.cvtColor(smoothBgr, hsv, Imgproc.COLOR_BGR2HSV)
+            Imgproc.cvtColor(smoothBgr, lab, Imgproc.COLOR_BGR2Lab)
+            Core.split(hsv, hsvChannels)
+            Core.split(lab, labChannels)
 
-            // 策略 1：标准高斯模糊 + 闭运算压平文字细节 + Canny 边缘检测
-            val morph = Mat()
-            try {
-                val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+            val sChannel = hsvChannels[1]
+            val lChannel = labChannels[0]
+            val aChannel = labChannels[1]
+            val bChannel = labChannels[2]
+
+            // 白纸显著性图：白纸高亮度(L) + 极低饱和度(S)，能将白纸从浅黄木桌、彩桌、深桌中强烈分离出来
+            Core.addWeighted(lChannel, 1.0, sChannel, -1.8, 0.0, paperScore)
+
+            val imgW = resized.cols()
+            val imgH = resized.rows()
+            val candidates = ArrayList<QuadCandidate>()
+
+            // 策略 1：基于「白纸显著性图 (L - 1.8*S)」做 Otsu 阈值分割（浅木桌、办公桌主力）
+            collectFromBinaryMask(
+                sourceChannel = paperScore,
+                invert = false,
+                paperScore = paperScore,
+                imgW = imgW,
+                imgH = imgH,
+                out = candidates
+            )
+
+            // 策略 2：基于低饱和度(S)反向分割（强力区分中性白纸与暖色木纹桌）
+            collectFromBinaryMask(
+                sourceChannel = sChannel,
+                invert = true,
+                paperScore = paperScore,
+                imgW = imgW,
+                imgH = imgH,
+                out = candidates
+            )
+
+            // 策略 3：基于纯亮度(L) Otsu 分割（深色桌面、黑色桌垫主力）
+            collectFromBinaryMask(
+                sourceChannel = lChannel,
+                invert = false,
+                paperScore = paperScore,
+                imgW = imgW,
+                imgH = imgH,
+                out = candidates
+            )
+
+            // 策略 4：非极速模式下补充 LAB 色度中性分割 + 多通道融合 Canny 边缘（兜底白桌/低对比度场景）
+            if (!fastMode) {
+                val diffA = Mat()
+                val diffB = Mat()
+                val chroma = Mat()
                 try {
-                    Imgproc.morphologyEx(gray, morph, Imgproc.MORPH_CLOSE, closeKernel)
+                    Core.absdiff(aChannel, Scalar(128.0), diffA)
+                    Core.absdiff(bChannel, Scalar(128.0), diffB)
+                    Core.add(diffA, diffB, chroma)
+                    collectFromBinaryMask(
+                        sourceChannel = chroma,
+                        invert = true,
+                        paperScore = paperScore,
+                        imgW = imgW,
+                        imgH = imgH,
+                        out = candidates
+                    )
                 } finally {
-                    closeKernel.release()
+                    diffA.release()
+                    diffB.release()
+                    chroma.release()
                 }
-                Imgproc.GaussianBlur(morph, blurred, Size(5.0, 5.0), 0.0)
-                Imgproc.Canny(blurred, edged, 40.0, 130.0)
-                Imgproc.dilate(edged, edged, kernel)
 
-                findBestQuad(edged, imageArea)?.let { quad ->
-                    return toNormalizedCorners(quad, resized.cols().toFloat(), resized.rows().toFloat())
-                }
-            } finally {
-                morph.release()
+                collectFromMultiChannelCanny(
+                    channels = listOf(lChannel, aChannel, bChannel),
+                    paperScore = paperScore,
+                    imgW = imgW,
+                    imgH = imgH,
+                    out = candidates
+                )
+            } else if (candidates.isEmpty()) {
+                // 极速模式下若分割未找到，再用轻量边缘检测兜底
+                collectFromMultiChannelCanny(
+                    channels = listOf(lChannel, bChannel),
+                    paperScore = paperScore,
+                    imgW = imgW,
+                    imgH = imgH,
+                    out = candidates
+                )
             }
 
-            // 策略 2：使用低阈值 Canny 作为低对比度桌面兜底
-            Imgproc.GaussianBlur(gray, blurred, Size(7.0, 7.0), 0.0)
-            Imgproc.Canny(blurred, edged, 20.0, 75.0)
-            Imgproc.dilate(edged, edged, kernel)
-
-            findBestQuad(edged, imageArea)?.let { quad ->
-                return toNormalizedCorners(quad, resized.cols().toFloat(), resized.rows().toFloat())
-            }
-
-            return DocumentCorners.DEFAULT_INSET
+            val best = candidates.maxByOrNull { it.score } ?: return null
+            return toNormalizedCorners(best.points, imgW.toFloat(), imgH.toFloat())
         } catch (_: Throwable) {
-            return DocumentCorners.DEFAULT_INSET
+            return null
         } finally {
             rgba.release()
             resized.release()
             bgr.release()
-            gray.release()
+            smoothBgr.release()
+            hsv.release()
+            lab.release()
+            hsvChannels.forEach { it.release() }
+            labChannels.forEach { it.release() }
+            paperScore.release()
+        }
+    }
+
+    private fun collectFromBinaryMask(
+        sourceChannel: Mat,
+        invert: Boolean,
+        paperScore: Mat,
+        imgW: Int,
+        imgH: Int,
+        out: MutableList<QuadCandidate>
+    ) {
+        val mask = Mat()
+        val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(11.0, 11.0))
+        val openKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 7.0))
+        try {
+            val threshType = (if (invert) Imgproc.THRESH_BINARY_INV else Imgproc.THRESH_BINARY) +
+                Imgproc.THRESH_OTSU
+            Imgproc.threshold(sourceChannel, mask, 0.0, 255.0, threshType)
+            Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, closeKernel)
+            Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, openKernel)
+            extractCandidatesFromContours(mask, paperScore, imgW, imgH, out)
+        } finally {
+            mask.release()
+            closeKernel.release()
+            openKernel.release()
+        }
+    }
+
+    private fun collectFromMultiChannelCanny(
+        channels: List<Mat>,
+        paperScore: Mat,
+        imgW: Int,
+        imgH: Int,
+        out: MutableList<QuadCandidate>
+    ) {
+        val combined = Mat.zeros(imgH, imgW, CvType.CV_8U)
+        val blurred = Mat()
+        val edged = Mat()
+        val dilateKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+        val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+        try {
+            for (ch in channels) {
+                Imgproc.GaussianBlur(ch, blurred, Size(5.0, 5.0), 0.0)
+                Imgproc.Canny(blurred, edged, 25.0, 85.0)
+                Core.bitwise_or(combined, edged, combined)
+            }
+            Imgproc.dilate(combined, combined, dilateKernel)
+            Imgproc.morphologyEx(combined, combined, Imgproc.MORPH_CLOSE, closeKernel)
+            extractCandidatesFromContours(combined, paperScore, imgW, imgH, out)
+        } finally {
+            combined.release()
             blurred.release()
             edged.release()
-            kernel.release()
+            dilateKernel.release()
+            closeKernel.release()
         }
+    }
+
+    private fun extractCandidatesFromContours(
+        binaryOrEdge: Mat,
+        paperScore: Mat,
+        imgW: Int,
+        imgH: Int,
+        out: MutableList<QuadCandidate>
+    ) {
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        val imageArea = imgW.toDouble() * imgH.toDouble()
+        try {
+            Imgproc.findContours(
+                binaryOrEdge,
+                contours,
+                hierarchy,
+                Imgproc.RETR_EXTERNAL,
+                Imgproc.CHAIN_APPROX_SIMPLE
+            )
+            val topContours = contours.sortedByDescending { Imgproc.contourArea(it) }.take(8)
+            for (contour in topContours) {
+                val area = Imgproc.contourArea(contour)
+                if (area < imageArea * 0.08 || area > imageArea * 0.96) continue
+
+                val quad = fitQuadToContour(contour, area) ?: continue
+                val ordered = orderPoints(quad)
+                val score = evaluateCandidate(ordered, paperScore, imgW, imgH)
+                if (score > 0.0) {
+                    out.add(QuadCandidate(ordered, score))
+                }
+            }
+        } finally {
+            contours.forEach { it.release() }
+            hierarchy.release()
+        }
+    }
+
+    /**
+     * 通过凸包 + 自适应多边形逼近拟合 4 个角点，解决轻微卷角或手指遮挡导致顶点多于 4 个的问题。
+     */
+    private fun fitQuadToContour(contour: MatOfPoint, contourArea: Double): Array<Point>? {
+        val hullIndices = MatOfInt()
+        try {
+            Imgproc.convexHull(contour, hullIndices)
+            val srcPts = contour.toArray()
+            val idxArr = hullIndices.toArray()
+            if (idxArr.size < 4) return null
+
+            val hullPts = Array(idxArr.size) { i -> srcPts[idxArr[i]] }
+            val hull2f = MatOfPoint2f(*hullPts)
+            val approx = MatOfPoint2f()
+            try {
+                val peri = Imgproc.arcLength(hull2f, true)
+                var eps = 0.015
+                while (eps <= 0.09) {
+                    Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
+                    val pts = approx.toArray()
+                    if (pts.size == 4) {
+                        return pts
+                    }
+                    eps += 0.008
+                }
+
+                // 若轮廓非常接近矩形（矩形度 > 0.85），使用最小外接矩形四个顶点兜底
+                val rotatedRect = Imgproc.minAreaRect(hull2f)
+                val rectArea = rotatedRect.size.width * rotatedRect.size.height
+                if (rectArea > 0.0 && (contourArea / rectArea) > 0.85) {
+                    val boxPts = Array(4) { Point() }
+                    rotatedRect.points(boxPts)
+                    return boxPts
+                }
+                return null
+            } finally {
+                hull2f.release()
+                approx.release()
+            }
+        } finally {
+            hullIndices.release()
+        }
+    }
+
+    /**
+     * 对候选四边形进行几何校验与白纸对比度打分，分数 <= 0 表示剔除。
+     */
+    private fun evaluateCandidate(
+        ordered: Array<Point>,
+        paperScore: Mat,
+        imgW: Int,
+        imgH: Int
+    ): Double {
+        val matOfPt = MatOfPoint(*ordered)
+        val isConvex = try {
+            Imgproc.isContourConvex(matOfPt)
+        } finally {
+            matOfPt.release()
+        }
+        if (!isConvex) return -1.0
+
+        val quadArea = computeQuadArea(ordered)
+        val imageArea = imgW.toDouble() * imgH.toDouble()
+        val areaRatio = quadArea / imageArea
+        if (areaRatio < 0.08 || areaRatio > 0.95) return -1.0
+
+        // 剔除紧贴整个画幅四边的假框（说明框住了整张照片而不是纸张）
+        val edgeMarginX = imgW * 0.015
+        val edgeMarginY = imgH * 0.015
+        val touchesAllFourEdges =
+            ordered.any { it.x <= edgeMarginX } &&
+                ordered.any { it.x >= imgW - edgeMarginX } &&
+                ordered.any { it.y <= edgeMarginY } &&
+                ordered.any { it.y >= imgH - edgeMarginY }
+        if (touchesAllFourEdges && areaRatio > 0.88) return -1.0
+
+        // 检查四个内角都在合理透视范围内（55° ~ 125°）
+        var anglePenalty = 0.0
+        for (i in 0 until 4) {
+            val prev = ordered[(i + 3) % 4]
+            val curr = ordered[i]
+            val next = ordered[(i + 1) % 4]
+            val angle = cornerAngleDegrees(prev, curr, next)
+            if (angle < 55.0 || angle > 125.0) return -1.0
+            anglePenalty += kotlin.math.abs(angle - 90.0)
+        }
+
+        // 检查宽高比在常见文档范围内
+        val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+        val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
+        val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+        val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
+        val avgW = (topW + botW) * 0.5
+        val avgH = (leftH + rightH) * 0.5
+        if (min(avgW, avgH) < 40.0) return -1.0
+        val aspect = max(avgW, avgH) / min(avgW, avgH)
+        if (aspect > 2.6) return -1.0
+
+        // 对边长度比例校验（透视变形通常不会超过 1.7 倍）
+        val wRatio = max(topW, botW) / min(topW, botW).coerceAtLeast(1.0)
+        val hRatio = max(leftH, rightH) / min(leftH, rightH).coerceAtLeast(1.0)
+        if (wRatio > 1.7 || hRatio > 1.7) return -1.0
+
+        // 采样纸张内部 vs 纸张外部的白纸得分差，精准挑出真正的文件区域
+        val contrastScore = samplePaperContrast(ordered, paperScore, imgW, imgH)
+
+        // 综合评分：面积权重 + 纸张内外对比度 + 角度规整度 + 居中加分
+        val centerX = ordered.map { it.x }.average()
+        val centerY = ordered.map { it.y }.average()
+        val centerDist = hypot((centerX - imgW * 0.5) / imgW, (centerY - imgH * 0.5) / imgH)
+        val centerBonus = (1.0 - centerDist).coerceIn(0.0, 1.0) * 25.0
+        val angleScore = (1.0 - (anglePenalty / 140.0)).coerceIn(0.0, 1.0) * 30.0
+        val areaScore = (areaRatio.coerceAtMost(0.80) / 0.80) * 45.0
+        val contrastBonus = contrastScore.coerceIn(-20.0, 160.0) * 0.75
+
+        return areaScore + angleScore + centerBonus + contrastBonus
+    }
+
+    /**
+     * 比较四边形内部 9 个点与四条边外侧 8 个点的「白纸显著性」均值差。
+     */
+    private fun samplePaperContrast(
+        ordered: Array<Point>,
+        paperScore: Mat,
+        imgW: Int,
+        imgH: Int
+    ): Double {
+        fun bilinear(u: Double, v: Double): Point {
+            val topX = ordered[0].x * (1 - u) + ordered[1].x * u
+            val topY = ordered[0].y * (1 - u) + ordered[1].y * u
+            val botX = ordered[3].x * (1 - u) + ordered[2].x * u
+            val botY = ordered[3].y * (1 - u) + ordered[2].y * u
+            return Point(topX * (1 - v) + botX * v, topY * (1 - v) + botY * v)
+        }
+
+        fun sampleAt(p: Point): Double? {
+            val x = p.x.roundToInt()
+            val y = p.y.roundToInt()
+            if (x !in 0 until imgW || y !in 0 until imgH) return null
+            return paperScore.get(y, x)?.firstOrNull()
+        }
+
+        val insideSamples = ArrayList<Double>(9)
+        for (u in listOf(0.25, 0.5, 0.75)) {
+            for (v in listOf(0.25, 0.5, 0.75)) {
+                sampleAt(bilinear(u, v))?.let { insideSamples.add(it) }
+            }
+        }
+        val outsideSamples = ArrayList<Double>(8)
+        val outsideCoords = listOf(
+            0.3 to -0.07, 0.7 to -0.07,
+            0.3 to 1.07, 0.7 to 1.07,
+            -0.07 to 0.3, -0.07 to 0.7,
+            1.07 to 0.3, 1.07 to 0.7
+        )
+        for ((u, v) in outsideCoords) {
+            sampleAt(bilinear(u, v))?.let { outsideSamples.add(it) }
+        }
+
+        if (insideSamples.isEmpty() || outsideSamples.isEmpty()) return 0.0
+        return insideSamples.average() - outsideSamples.average()
+    }
+
+    private fun computeQuadArea(ordered: Array<Point>): Double {
+        var sum = 0.0
+        for (i in 0 until 4) {
+            val curr = ordered[i]
+            val next = ordered[(i + 1) % 4]
+            sum += curr.x * next.y - next.x * curr.y
+        }
+        return kotlin.math.abs(sum) * 0.5
+    }
+
+    private fun cornerAngleDegrees(p1: Point, vertex: Point, p2: Point): Double {
+        val v1x = p1.x - vertex.x
+        val v1y = p1.y - vertex.y
+        val v2x = p2.x - vertex.x
+        val v2y = p2.y - vertex.y
+        val mag1 = hypot(v1x, v1y)
+        val mag2 = hypot(v2x, v2y)
+        if (mag1 < 1e-6 || mag2 < 1e-6) return 0.0
+        val cos = ((v1x * v2x + v1y * v2y) / (mag1 * mag2)).coerceIn(-1.0, 1.0)
+        return Math.toDegrees(acos(cos))
     }
 
     /**
@@ -231,9 +591,7 @@ object DocumentProcessor {
     }
 
     /**
-     * 彩色增强（办公王牌滤镜）：
-     * 对 B/G/R 三通道分别估算纸张光照背景图并做除法归一化，
-     * 能彻底去除手机阴影和发黄灯光，同时完整保留红公章与蓝色签字，最后做温和对比度拉伸和文字锐化。
+     * 彩色增强（办公王牌滤镜）：去阴影、提白底，完整保留红公章与蓝字。
      */
     private fun enhanceColorDocument(bgr: Mat, outRgba: Mat) {
         val channels = ArrayList<Mat>(3)
@@ -263,8 +621,7 @@ object DocumentProcessor {
     }
 
     /**
-     * 高清黑白（打印级清晰）：
-     * 先做光照归一化彻底去阴影，再通过平滑高对比度曲线让纸底纯白、黑字锐黑且保留抗锯齿边缘。
+     * 高清黑白（打印级清晰）。
      */
     private fun enhanceBlackWhiteDocument(bgr: Mat, outRgba: Mat) {
         val gray = Mat()
@@ -282,7 +639,6 @@ object DocumentProcessor {
             } finally {
                 norm.release()
             }
-            // 轻微降噪，消除纸张纹理杂点
             Imgproc.GaussianBlur(shadowFree, denoised, Size(3.0, 3.0), 0.6)
             applyUnsharpMask(denoised, sharpened, amount = 0.65, sigma = 1.0)
             Core.LUT(sharpened, lut, finalGray)
@@ -298,7 +654,7 @@ object DocumentProcessor {
     }
 
     /**
-     * 文档灰度：去阴影 + 适度对比度拉伸 + 轻锐化，保留浅色底纹与表格层次。
+     * 文档灰度：去阴影 + 适度对比度拉伸 + 轻锐化。
      */
     private fun enhanceGrayscaleDocument(bgr: Mat, outRgba: Mat) {
         val gray = Mat()
@@ -324,10 +680,6 @@ object DocumentProcessor {
         }
     }
 
-    /**
-     * 单通道光照归一化：
-     * 缩小到 1/4 尺寸 -> 大核膨胀抹掉文字与印章 -> 高斯平滑获得柔和光照背景图 -> 还原原尺寸 -> 原图/背景*255。
-     */
     private fun removeShadowSingleChannel(channel: Mat): Mat {
         val smallW = (channel.cols() / 4).coerceAtLeast(32)
         val smallH = (channel.rows() / 4).coerceAtLeast(32)
@@ -350,7 +702,7 @@ object DocumentProcessor {
 
             channel.convertTo(chFloat, CvType.CV_32F)
             bgFull.convertTo(bgFloat, CvType.CV_32F)
-            Core.add(bgFloat, Scalar(1.0), bgFloat) // 防止除零
+            Core.add(bgFloat, Scalar(1.0), bgFloat)
             Core.divide(chFloat, bgFloat, divided, 255.0)
             divided.convertTo(result, CvType.CV_8U)
             return result
@@ -366,9 +718,6 @@ object DocumentProcessor {
         }
     }
 
-    /**
-     * 生成 256 级色调映射表：低于 blackPoint 压黑，高于 whitePoint 提纯白，中间按 gamma 曲线平滑过渡。
-     */
     private fun buildToneCurveLut(blackPoint: Double, whitePoint: Double, gamma: Double): Mat {
         val lut = Mat(1, 256, CvType.CV_8U)
         val table = ByteArray(256)
@@ -398,49 +747,6 @@ object DocumentProcessor {
         }
     }
 
-    private fun findBestQuad(edged: Mat, imageArea: Double): Array<Point>? {
-        val contours = ArrayList<MatOfPoint>()
-        val hierarchy = Mat()
-        try {
-            Imgproc.findContours(edged, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
-            val sorted = contours.sortedByDescending { Imgproc.contourArea(it) }.take(12)
-
-            for (contour in sorted) {
-                val area = Imgproc.contourArea(contour)
-                if (area < imageArea * 0.12 || area > imageArea * 0.98) continue
-
-                val contour2f = MatOfPoint2f(*contour.toArray())
-                val approx = MatOfPoint2f()
-                try {
-                    val peri = Imgproc.arcLength(contour2f, true)
-                    Imgproc.approxPolyDP(contour2f, approx, 0.02 * peri, true)
-                    val pts = approx.toArray()
-                    if (pts.size == 4) {
-                        val approxInt = MatOfPoint(*pts)
-                        val isConvex = try {
-                            Imgproc.isContourConvex(approxInt)
-                        } finally {
-                            approxInt.release()
-                        }
-                        if (isConvex) {
-                            return orderPoints(pts)
-                        }
-                    }
-                } finally {
-                    contour2f.release()
-                    approx.release()
-                }
-            }
-            return null
-        } finally {
-            contours.forEach { it.release() }
-            hierarchy.release()
-        }
-    }
-
-    /**
-     * 将 4 个角点按 [左上, 右上, 右下, 左下] 稳定排序。
-     */
     private fun orderPoints(points: Array<Point>): Array<Point> {
         val sortedBySum = points.sortedBy { it.x + it.y }
         val topLeft = sortedBySum.first()

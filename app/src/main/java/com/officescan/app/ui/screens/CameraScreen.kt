@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -60,7 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -69,17 +72,28 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.officescan.app.model.DocumentCorners
+import com.officescan.app.model.NormalizedPoint
 import com.officescan.app.processing.BitmapUtils
+import com.officescan.app.processing.DocumentProcessor
 import com.officescan.app.ui.theme.PrimaryBlue
 import kotlinx.coroutines.delay
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 private enum class LightMode(val label: String) {
     OFF("关灯"),
     TORCH("常亮补光"),
     FLASH("闪光灯")
 }
+
+private data class LiveDetectionFrame(
+    val corners: DocumentCorners,
+    val sourceWidth: Int,
+    val sourceHeight: Int
+)
 
 @Composable
 fun CameraScreen(
@@ -132,6 +146,7 @@ fun CameraScreen(
     var lightMode by remember { mutableStateOf(LightMode.OFF) }
     var isCapturing by remember { mutableStateOf(false) }
     var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
+    var liveDetection by remember { mutableStateOf<LiveDetectionFrame?>(null) }
 
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
@@ -143,7 +158,6 @@ fun CameraScreen(
         }
     }
 
-    // 清理聚焦光圈动画
     LaunchedEffect(focusRingPoint) {
         if (focusRingPoint != null) {
             delay(900)
@@ -151,7 +165,6 @@ fun CameraScreen(
         }
     }
 
-    // 同步补光灯/闪光灯状态
     LaunchedEffect(lightMode, cameraRef, imageCaptureRef) {
         val cam = cameraRef ?: return@LaunchedEffect
         val capture = imageCaptureRef ?: return@LaunchedEffect
@@ -173,8 +186,11 @@ fun CameraScreen(
 
     DisposableEffect(lifecycleOwner) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = ContextCompat.getMainExecutor(context)
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val analysisExecutor = Executors.newSingleThreadExecutor()
         var boundProvider: ProcessCameraProvider? = null
+        var lastAnalyzedMs = 0L
+        var missCount = 0
 
         cameraProviderFuture.addListener({
             try {
@@ -187,23 +203,74 @@ fun CameraScreen(
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .build()
 
+                // 实时文档边缘追踪（节流至约 4~5 fps，省电流畅）
+                val imageAnalysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        val now = System.currentTimeMillis()
+                        if (now - lastAnalyzedMs < 220L) return@setAnalyzer
+                        lastAnalyzedMs = now
+
+                        val rawBmp = imageProxy.toBitmap()
+                        val rotation = imageProxy.imageInfo.rotationDegrees
+                        val upright = if (rotation != 0) {
+                            BitmapUtils.rotateBitmap(rawBmp, rotation).also {
+                                if (it !== rawBmp) rawBmp.recycle()
+                            }
+                        } else {
+                            rawBmp
+                        }
+
+                        val w = upright.width
+                        val h = upright.height
+                        val detected = try {
+                            DocumentProcessor.detectDocumentCornersOrNull(upright, fastMode = true)
+                        } finally {
+                            upright.recycle()
+                        }
+
+                        mainExecutor.execute {
+                            if (detected != null) {
+                                missCount = 0
+                                val prev = liveDetection?.corners
+                                val smoothed = if (prev != null) smoothCorners(prev, detected, 0.45f) else detected
+                                liveDetection = LiveDetectionFrame(smoothed, w, h)
+                            } else {
+                                missCount++
+                                if (missCount >= 3) {
+                                    liveDetection = null
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // 单帧异常忽略，不影响正常取景
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+
                 provider.unbindAll()
                 val camera = provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
-                    imageCapture
+                    imageCapture,
+                    imageAnalysis
                 )
                 cameraRef = camera
                 imageCaptureRef = imageCapture
             } catch (t: Throwable) {
                 onError("相机启动失败：${t.message ?: "请检查权限"}")
             }
-        }, executor)
+        }, mainExecutor)
 
         onDispose {
             cameraRef?.cameraControl?.enableTorch(false)
             boundProvider?.unbindAll()
+            analysisExecutor.shutdown()
         }
     }
 
@@ -212,7 +279,6 @@ fun CameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 相机预览 + 点击对焦
         AndroidView(
             factory = {
                 previewView.apply {
@@ -233,38 +299,69 @@ fun CameraScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 柔和的文档对齐参考角标 + 点击对焦环
+        // 实时文档追踪框 + 辅助角标 + 点击对焦环
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val padX = size.width * 0.09f
-            val padY = size.height * 0.16f
-            val cornerLen = 28.dp.toPx()
-            val stroke = 2.dp.toPx()
-            val guideColor = Color.White.copy(alpha = 0.55f)
+            val frame = liveDetection
+            if (frame != null && frame.sourceWidth > 0 && frame.sourceHeight > 0) {
+                // 按 PreviewView.ScaleType.FILL_CENTER 精确映射坐标
+                val scale = max(size.width / frame.sourceWidth, size.height / frame.sourceHeight)
+                val scaledW = frame.sourceWidth * scale
+                val scaledH = frame.sourceHeight * scale
+                val offsetX = (size.width - scaledW) / 2f
+                val offsetY = (size.height - scaledH) / 2f
 
-            // 左上
-            drawLine(guideColor, Offset(padX, padY), Offset(padX + cornerLen, padY), stroke, StrokeCap.Round)
-            drawLine(guideColor, Offset(padX, padY), Offset(padX, padY + cornerLen), stroke, StrokeCap.Round)
-            // 右上
-            drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX - cornerLen, padY), stroke, StrokeCap.Round)
-            drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX, padY + cornerLen), stroke, StrokeCap.Round)
-            // 左下
-            drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX + cornerLen, size.height - padY), stroke, StrokeCap.Round)
-            drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
-            // 右下
-            drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX - cornerLen, size.height - padY), stroke, StrokeCap.Round)
-            drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
+                val pts = frame.corners.toList().map { pt ->
+                    Offset(
+                        x = offsetX + pt.x * scaledW,
+                        y = offsetY + pt.y * scaledH
+                    )
+                }
+                val quadPath = Path().apply {
+                    moveTo(pts[0].x, pts[0].y)
+                    lineTo(pts[1].x, pts[1].y)
+                    lineTo(pts[2].x, pts[2].y)
+                    lineTo(pts[3].x, pts[3].y)
+                    close()
+                }
+                drawPath(path = quadPath, color = Color(0xFF00C46B).copy(alpha = 0.16f))
+                drawPath(
+                    path = quadPath,
+                    color = Color(0xFF00E676),
+                    style = Stroke(width = 2.8.dp.toPx())
+                )
+                pts.forEach { corner ->
+                    drawCircle(color = Color.White, radius = 6.dp.toPx(), center = corner)
+                    drawCircle(color = Color(0xFF00C46B), radius = 3.5.dp.toPx(), center = corner)
+                }
+            } else {
+                // 未锁定纸张时显示柔和的居中对齐角标
+                val padX = size.width * 0.09f
+                val padY = size.height * 0.16f
+                val cornerLen = 28.dp.toPx()
+                val stroke = 2.dp.toPx()
+                val guideColor = Color.White.copy(alpha = 0.48f)
+
+                drawLine(guideColor, Offset(padX, padY), Offset(padX + cornerLen, padY), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(padX, padY), Offset(padX, padY + cornerLen), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX - cornerLen, padY), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(size.width - padX, padY), Offset(size.width - padX, padY + cornerLen), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX + cornerLen, size.height - padY), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(padX, size.height - padY), Offset(padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX - cornerLen, size.height - padY), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(size.width - padX, size.height - padY), Offset(size.width - padX, size.height - padY - cornerLen), stroke, StrokeCap.Round)
+            }
 
             focusRingPoint?.let { pt ->
                 drawCircle(
                     color = Color(0xFFFFD60A),
                     radius = 32.dp.toPx(),
                     center = pt,
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx())
+                    style = Stroke(width = 2.dp.toPx())
                 )
             }
         }
 
-        // 顶部栏：返回 + 提示 + 补光切换
+        // 顶部栏
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -283,14 +380,16 @@ fun CameraScreen(
                 Icon(Icons.Rounded.Close, contentDescription = "返回", tint = Color.White)
             }
 
+            val locked = liveDetection != null
             Surface(
-                color = Color.Black.copy(alpha = 0.48f),
+                color = if (locked) Color(0xFF00A859).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.5f),
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Text(
-                    text = "请将文件完整放入画面，点击屏幕可对焦",
+                    text = if (locked) "已自动锁定纸张，点击拍照即可" else "请将文件完整放入画面",
                     color = Color.White,
                     fontSize = 12.sp,
+                    fontWeight = if (locked) FontWeight.Medium else FontWeight.Normal,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
@@ -340,7 +439,6 @@ fun CameraScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // 相册导入
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
@@ -358,7 +456,6 @@ fun CameraScreen(
                     Text("相册", color = Color.White, fontSize = 12.sp)
                 }
 
-                // 拍照快门按钮
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -406,7 +503,6 @@ fun CameraScreen(
                     }
                 }
 
-                // 已拍页数入口
                 if (scannedCount > 0) {
                     Surface(
                         onClick = onBack,
@@ -427,6 +523,23 @@ fun CameraScreen(
             }
         }
     }
+}
+
+private fun smoothCorners(
+    prev: DocumentCorners,
+    next: DocumentCorners,
+    alpha: Float
+): DocumentCorners {
+    fun lerp(a: NormalizedPoint, b: NormalizedPoint) = NormalizedPoint(
+        x = a.x + (b.x - a.x) * alpha,
+        y = a.y + (b.y - a.y) * alpha
+    )
+    return DocumentCorners(
+        topLeft = lerp(prev.topLeft, next.topLeft),
+        topRight = lerp(prev.topRight, next.topRight),
+        bottomRight = lerp(prev.bottomRight, next.bottomRight),
+        bottomLeft = lerp(prev.bottomLeft, next.bottomLeft)
+    )
 }
 
 @Composable

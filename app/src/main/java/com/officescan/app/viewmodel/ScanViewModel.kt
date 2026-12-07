@@ -60,6 +60,14 @@ data class ScanUiState(
     val errorMessage: String? = null
 )
 
+private data class PreparedEdit(
+    val originalPath: String,
+    val originalBitmap: Bitmap,
+    val previewBitmap: Bitmap?,
+    val corners: DocumentCorners,
+    val startStep: EditorStep
+)
+
 class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(ScanUiState())
@@ -93,24 +101,41 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 相机拍摄完成后调用：校正 EXIF -> 自动识别文档四角 -> 进入切边确认页。
+     * 相机拍摄完成后调用：校正 EXIF -> 自动识别文档四角 -> 识别成功直接拉直并强化预览（免去手动拖角）。
      */
     fun onPhotoCaptured(capturedFile: File) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在识别文档边缘...") }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在自动切边并强化画面...") }
             try {
                 val context = getApplication<Application>()
                 val pageId = UUID.randomUUID().toString()
                 val originalFile = File(BitmapUtils.getScansDir(context), "${pageId}_orig.jpg")
 
-                val result = withContext(Dispatchers.Default) {
+                val prepared = withContext(Dispatchers.Default) {
                     val normalized = BitmapUtils.normalizeImageFile(capturedFile, originalFile)
                         ?: error("无法读取拍摄的图片")
                     capturedFile.delete()
-                    val bmp = BitmapUtils.decodeSampledBitmap(normalized.absolutePath, 1800)
+                    val origBmp = BitmapUtils.decodeSampledBitmap(normalized.absolutePath, 1800)
                         ?: error("图片解码失败")
-                    val corners = DocumentProcessor.detectDocumentCorners(bmp)
-                    Triple(normalized.absolutePath, bmp, corners)
+                    val detected = DocumentProcessor.detectDocumentCornersOrNull(origBmp, fastMode = false)
+                    val corners = detected ?: DocumentCorners.DEFAULT_INSET
+                    val previewBmp = if (detected != null) {
+                        DocumentProcessor.processPage(
+                            source = origBmp,
+                            corners = corners,
+                            filterMode = FilterMode.COLOR_ENHANCED,
+                            rotationDegrees = 0
+                        )
+                    } else {
+                        null
+                    }
+                    PreparedEdit(
+                        originalPath = normalized.absolutePath,
+                        originalBitmap = origBmp,
+                        previewBitmap = previewBmp,
+                        corners = corners,
+                        startStep = if (detected != null) EditorStep.ENHANCE else EditorStep.CROP
+                    )
                 }
 
                 releaseEditorBitmaps()
@@ -122,12 +147,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                         editor = EditorState(
                             existingPageId = null,
                             fromCamera = true,
-                            originalPath = result.first,
-                            originalBitmap = result.second,
-                            corners = result.third,
+                            originalPath = prepared.originalPath,
+                            originalBitmap = prepared.originalBitmap,
+                            previewBitmap = prepared.previewBitmap,
+                            corners = prepared.corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0,
-                            step = EditorStep.CROP
+                            step = prepared.startStep
                         )
                     )
                 }
@@ -159,19 +185,36 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun importSingleImageForEdit(uri: Uri) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, busyMessage = "正在导入并识别文档边缘...") }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在导入并自动切边强化...") }
             try {
                 val context = getApplication<Application>()
                 val pageId = UUID.randomUUID().toString()
                 val originalFile = File(BitmapUtils.getScansDir(context), "${pageId}_orig.jpg")
 
-                val result = withContext(Dispatchers.Default) {
+                val prepared = withContext(Dispatchers.Default) {
                     val saved = BitmapUtils.copyAndNormalizeUri(context, uri, originalFile)
                         ?: error("无法读取所选图片")
-                    val bmp = BitmapUtils.decodeSampledBitmap(saved.absolutePath, 1800)
+                    val origBmp = BitmapUtils.decodeSampledBitmap(saved.absolutePath, 1800)
                         ?: error("图片解码失败")
-                    val corners = DocumentProcessor.detectDocumentCorners(bmp)
-                    Triple(saved.absolutePath, bmp, corners)
+                    val detected = DocumentProcessor.detectDocumentCornersOrNull(origBmp, fastMode = false)
+                    val corners = detected ?: DocumentCorners.DEFAULT_INSET
+                    val previewBmp = if (detected != null) {
+                        DocumentProcessor.processPage(
+                            source = origBmp,
+                            corners = corners,
+                            filterMode = FilterMode.COLOR_ENHANCED,
+                            rotationDegrees = 0
+                        )
+                    } else {
+                        null
+                    }
+                    PreparedEdit(
+                        originalPath = saved.absolutePath,
+                        originalBitmap = origBmp,
+                        previewBitmap = previewBmp,
+                        corners = corners,
+                        startStep = if (detected != null) EditorStep.ENHANCE else EditorStep.CROP
+                    )
                 }
 
                 releaseEditorBitmaps()
@@ -183,12 +226,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                         editor = EditorState(
                             existingPageId = null,
                             fromCamera = false,
-                            originalPath = result.first,
-                            originalBitmap = result.second,
-                            corners = result.third,
+                            originalPath = prepared.originalPath,
+                            originalBitmap = prepared.originalBitmap,
+                            previewBitmap = prepared.previewBitmap,
+                            corners = prepared.corners,
                             filterMode = FilterMode.COLOR_ENHANCED,
                             rotationDegrees = 0,
-                            step = EditorStep.CROP
+                            step = prepared.startStep
                         )
                     )
                 }

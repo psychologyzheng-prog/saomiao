@@ -85,8 +85,8 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
         when (state.screen) {
             AppScreen.CAMERA -> viewModel.goHome()
             AppScreen.EDITOR -> {
-                if (state.editor.step == EditorStep.ENHANCE && state.editor.existingPageId == null) {
-                    viewModel.goToCropStep()
+                if (state.editor.step == EditorStep.CROP && state.editor.previewBitmap != null) {
+                    viewModel.proceedToEnhanceStep()
                 } else {
                     viewModel.discardEditorAndBack()
                 }
