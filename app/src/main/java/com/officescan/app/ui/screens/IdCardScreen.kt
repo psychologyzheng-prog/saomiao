@@ -220,6 +220,7 @@ fun IdCardScreen(
     }
 
     // 主界面：身份证正反面录入 + A4 合成预览
+    val preview = idCard.a4Preview?.takeIf { !it.isRecycled }
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -292,8 +293,7 @@ fun IdCardScreen(
                 }
 
                 // 合成后的 A4 效果实时预览
-                val preview = idCard.a4Preview
-                if (preview != null && !preview.isRecycled) {
+                if (preview != null) {
                     Card(
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = CardWhite),
