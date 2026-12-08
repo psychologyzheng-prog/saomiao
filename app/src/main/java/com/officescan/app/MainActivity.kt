@@ -28,7 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,7 +45,6 @@ import com.officescan.app.ui.screens.IdCardScreen
 import com.officescan.app.ui.theme.OfficeScannerTheme
 import com.officescan.app.ui.theme.PrimaryBlue
 import com.officescan.app.viewmodel.AppScreen
-import com.officescan.app.viewmodel.EditorStep
 import com.officescan.app.viewmodel.ScanViewModel
 import org.opencv.android.OpenCVLoader
 
@@ -71,7 +70,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsState()
-    var pendingGalleryNewProject by remember { mutableStateOf(false) }
+    var pendingGalleryNewProject by rememberSaveable { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 30)
@@ -92,15 +91,9 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
         when (state.screen) {
             AppScreen.DETAIL -> viewModel.goToProjectsList()
             AppScreen.CAMERA -> viewModel.exitCamera()
-            AppScreen.ID_CARD -> viewModel.goToProjectsList()
+            AppScreen.ID_CARD -> viewModel.onIdCardBackPressed()
             AppScreen.ANNOTATE -> viewModel.exitAnnotateWithoutSave()
-            AppScreen.EDITOR -> {
-                if (state.editor.step == EditorStep.CROP && state.editor.previewBitmap != null) {
-                    viewModel.proceedToEnhanceStep()
-                } else {
-                    viewModel.discardEditorAndBack()
-                }
-            }
+            AppScreen.EDITOR -> viewModel.onEditorBackPressed()
             AppScreen.PROJECTS -> Unit
         }
     }
@@ -152,6 +145,7 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
 
             AppScreen.CAMERA -> CameraScreen(
                 scannedCount = state.activeDocument?.pages?.size ?: 0,
+                pendingBurstCount = state.pendingBurstCount,
                 onBack = viewModel::exitCamera,
                 onPickFromGallery = { launchGallery(false) },
                 onPhotoCaptured = viewModel::onPhotoCaptured,
@@ -170,7 +164,9 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                 onRotate = viewModel::rotateEditorPreview,
                 onOpenAnnotate = viewModel::openAnnotateFromEditor,
                 onSave = viewModel::saveEditorPage,
-                onCancel = viewModel::discardEditorAndBack
+                onBack = viewModel::onEditorBackPressed,
+                onDismissDiscard = viewModel::dismissDiscardConfirm,
+                onConfirmDiscard = viewModel::discardEditorAndBack
             )
 
             AppScreen.ANNOTATE -> {
@@ -178,7 +174,8 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                 if (baseBmp != null && !baseBmp.isRecycled) {
                     AnnotateScreen(
                         baseBitmap = baseBmp,
-                        initialMarkups = state.editor.markups,
+                        initialMarkups = state.editor.draftAnnotateStrokes ?: state.editor.markups,
+                        onDraftChange = viewModel::updateDraftAnnotateStrokes,
                         onConfirm = viewModel::applyMarkupsFromAnnotate,
                         onCancel = viewModel::exitAnnotateWithoutSave
                     )
@@ -188,7 +185,17 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
             }
 
             AppScreen.ID_CARD -> IdCardScreen(
-                onBack = viewModel::goToProjectsList,
+                idCard = state.idCard,
+                onBack = viewModel::onIdCardBackPressed,
+                onStartCapture = viewModel::startIdCardCamera,
+                onCloseCapture = viewModel::closeIdCardCamera,
+                onPhotoCaptured = viewModel::onIdCardPhotoCaptured,
+                onGallerySelected = viewModel::onIdCardGallerySelected,
+                onStartCrop = viewModel::startIdCardCrop,
+                onCloseCrop = viewModel::closeIdCardCrop,
+                onApplyCrop = viewModel::applyIdCardCrop,
+                onSelectFilter = viewModel::selectIdCardFilter,
+                onSelectScale = viewModel::selectIdCardScale,
                 onConfirmA4 = viewModel::saveIdCardA4Document,
                 onError = viewModel::reportError
             )

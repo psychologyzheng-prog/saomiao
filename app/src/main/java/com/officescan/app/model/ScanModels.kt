@@ -48,6 +48,14 @@ data class DocumentCorners(
 }
 
 /**
+ * 相机实时取景器锁定的边缘提示（附带分析帧宽高比，用于拍照后跨流比例一致性校验）。
+ */
+data class LiveDetectionHint(
+    val corners: DocumentCorners,
+    val frameAspectRatio: Float
+)
+
+/**
  * 办公文档画面强化模式。
  */
 enum class FilterMode(val label: String, val description: String) {
@@ -73,8 +81,8 @@ enum class PdfQuality(
     val maxLongEdgePx: Int,
     val jpegQuality: Int
 ) {
-    HIGH("高清（推荐打印）", maxLongEdgePx = 2200, jpegQuality = 90),
-    STANDARD("标准（适合微信传输）", maxLongEdgePx = 1500, jpegQuality = 80)
+    HIGH("高清（推荐打印）", maxLongEdgePx = 3000, jpegQuality = 90),
+    STANDARD("标准（适合微信传输）", maxLongEdgePx = 1650, jpegQuality = 80)
 }
 
 /**

@@ -30,11 +30,14 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: 编译可直接安装的 APK（适配小米 14 Pro arm64）
-        run: gradle assembleDebug --no-daemon
+      - name: 运行算法与持久化单元测试
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: 编译 R8 瘦身优化版 Release APK（适配小米 14 Pro arm64）
+        run: gradle assembleRelease --no-daemon
 
       - name: 重命名 APK 方便识别
-        run: cp app/build/outputs/apk/debug/app-debug.apk 简扫PDF-arm64.apk
+        run: cp app/build/outputs/apk/release/app-release.apk 简扫PDF-arm64.apk
 
       - name: 上传 APK 构建产物
         uses: actions/upload-artifact@v4

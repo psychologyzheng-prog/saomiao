@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -93,13 +94,22 @@ private val MosaicWidthOptions = listOf(
 fun AnnotateScreen(
     baseBitmap: Bitmap,
     initialMarkups: List<MarkupStroke>,
+    onDraftChange: (List<MarkupStroke>) -> Unit = {},
     onConfirm: (List<MarkupStroke>) -> Unit,
     onCancel: () -> Unit
 ) {
     val imageBitmap = remember(baseBitmap) { baseBitmap.asImageBitmap() }
     val mosaicBitmap = remember(baseBitmap) { MarkupRenderer.createMosaicBitmap(baseBitmap) }
 
-    var strokes by remember(initialMarkups) { mutableStateOf(initialMarkups) }
+    DisposableEffect(mosaicBitmap) {
+        onDispose {
+            if (!mosaicBitmap.isRecycled) {
+                mosaicBitmap.recycle()
+            }
+        }
+    }
+
+    var strokes by remember { mutableStateOf(initialMarkups) }
     var activeStroke by remember { mutableStateOf<MarkupStroke?>(null) }
 
     var toolType by remember { mutableStateOf(MarkupType.PEN) }
@@ -121,6 +131,7 @@ fun AnnotateScreen(
     val latestColor by rememberUpdatedState(selectedColorArgb)
     val latestPenWidth by rememberUpdatedState(penWidth)
     val latestMosaicWidth by rememberUpdatedState(mosaicWidth)
+    val latestOnDraftChange by rememberUpdatedState(onDraftChange)
 
     Column(
         modifier = Modifier
@@ -151,7 +162,13 @@ fun AnnotateScreen(
                 modifier = Modifier.weight(1f)
             )
             IconButton(
-                onClick = { if (strokes.isNotEmpty()) strokes = strokes.dropLast(1) },
+                onClick = {
+                    if (strokes.isNotEmpty()) {
+                        val next = strokes.dropLast(1)
+                        strokes = next
+                        onDraftChange(next)
+                    }
+                },
                 enabled = strokes.isNotEmpty()
             ) {
                 Icon(
@@ -161,7 +178,10 @@ fun AnnotateScreen(
                 )
             }
             IconButton(
-                onClick = { strokes = emptyList() },
+                onClick = {
+                    strokes = emptyList()
+                    onDraftChange(emptyList())
+                },
                 enabled = strokes.isNotEmpty()
             ) {
                 Icon(
@@ -239,8 +259,10 @@ fun AnnotateScreen(
                                 }
                             }
 
-                            strokes = strokes + currentStroke
+                            val updatedStrokes = strokes + currentStroke
+                            strokes = updatedStrokes
                             activeStroke = null
+                            latestOnDraftChange(updatedStrokes)
                         }
                     }
             ) {

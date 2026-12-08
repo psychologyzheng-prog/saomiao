@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,6 +36,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -51,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.officescan.app.model.DocumentCorners
 import com.officescan.app.model.FilterMode
 import com.officescan.app.ui.components.InteractiveCropCanvas
+import com.officescan.app.ui.theme.DangerRed
 import com.officescan.app.ui.theme.PrimaryBlue
 import com.officescan.app.viewmodel.EditorState
 import com.officescan.app.viewmodel.EditorStep
@@ -70,7 +73,9 @@ fun EditorScreen(
     onRotate: () -> Unit,
     onOpenAnnotate: () -> Unit,
     onSave: (continueShooting: Boolean) -> Unit,
-    onCancel: () -> Unit
+    onBack: () -> Unit,
+    onDismissDiscard: () -> Unit,
+    onConfirmDiscard: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -86,15 +91,7 @@ fun EditorScreen(
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = {
-                    if (editor.step == EditorStep.CROP && editor.previewBitmap != null) {
-                        onProceedToEnhance()
-                    } else {
-                        onCancel()
-                    }
-                }
-            ) {
+            IconButton(onClick = onBack) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "返回",
@@ -328,6 +325,35 @@ fun EditorScreen(
                 }
             }
         }
+    }
+
+    if (editor.showDiscardConfirm) {
+        val isNewPage = editor.existingPageId == null
+        AlertDialog(
+            onDismissRequest = onDismissDiscard,
+            title = {
+                Text(if (isNewPage) "放弃当前扫描页？" else "放弃本次修改？")
+            },
+            text = {
+                Text(
+                    if (isNewPage) {
+                        "当前扫描页尚未保存，退出后将丢弃本次照片与批注。"
+                    } else {
+                        "当前页面的裁切、滤镜或批注修改尚未保存，确定放弃吗？"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onConfirmDiscard) {
+                    Text("放弃退出", color = DangerRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissDiscard) {
+                    Text("继续编辑")
+                }
+            }
+        )
     }
 }
 

@@ -1,14 +1,17 @@
 package com.officescan.app.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
+import android.provider.Settings
+import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -25,6 +28,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -48,7 +52,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashlightOn
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -65,7 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,10 +90,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.officescan.app.model.DocumentCorners
 import com.officescan.app.model.FilterMode
-import com.officescan.app.model.NormalizedPoint
 import com.officescan.app.processing.BitmapUtils
-import com.officescan.app.processing.DocumentProcessor
-import com.officescan.app.processing.MarkupRenderer
 import com.officescan.app.ui.components.InteractiveCropCanvas
 import com.officescan.app.ui.theme.CardWhite
 import com.officescan.app.ui.theme.DividerLight
@@ -98,134 +98,53 @@ import com.officescan.app.ui.theme.PrimaryBlue
 import com.officescan.app.ui.theme.SurfaceBg
 import com.officescan.app.ui.theme.TextPrimary
 import com.officescan.app.ui.theme.TextSecondary
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.officescan.app.viewmodel.IdCardState
+import com.officescan.app.viewmodel.IdSide
+import com.officescan.app.viewmodel.IdSideData
+import kotlinx.coroutines.delay
 import java.io.File
-
-private enum class IdSide(val title: String) {
-    FRONT("人像面（正面）"),
-    BACK("国徽面（反面）")
-}
-
-private data class IdSideData(
-    val sourceBitmap: Bitmap,
-    val corners: DocumentCorners,
-    val cardBitmap: Bitmap
-)
+import java.util.concurrent.TimeUnit
 
 /**
  * 身份证正反面拼到同一页标准 A4 界面：
- * 支持分别拍照或相册导入正反两面 -> 自动切边拉直（可随时微调四角）-> 一键合成 A4 保存为项目。
+ * 核心图像与状态统一由 ScanViewModel 托管，分屏/深色模式切换不丢卡面，退出时统一回收释放内存。
  */
 @Composable
 fun IdCardScreen(
+    idCard: IdCardState,
     onBack: () -> Unit,
-    onConfirmA4: (Bitmap) -> Unit,
+    onStartCapture: (IdSide) -> Unit,
+    onCloseCapture: () -> Unit,
+    onPhotoCaptured: (IdSide, File) -> Unit,
+    onGallerySelected: (IdSide, Uri) -> Unit,
+    onStartCrop: (IdSide) -> Unit,
+    onCloseCrop: () -> Unit,
+    onApplyCrop: (IdSide, DocumentCorners) -> Unit,
+    onSelectFilter: (FilterMode) -> Unit,
+    onSelectScale: (Boolean) -> Unit,
+    onConfirmA4: () -> Unit,
     onError: (String) -> Unit
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var frontSide by remember { mutableStateOf<IdSideData?>(null) }
-    var backSide by remember { mutableStateOf<IdSideData?>(null) }
-    var filterMode by remember { mutableStateOf(FilterMode.COLOR_ENHANCED) }
-    var realPhysicalScale by remember { mutableStateOf(true) }
-    var a4Preview by remember { mutableStateOf<Bitmap?>(null) }
-    var isWorking by remember { mutableStateOf(false) }
-
-    var capturingSide by remember { mutableStateOf<IdSide?>(null) }
-    var croppingSide by remember { mutableStateOf<IdSide?>(null) }
-    var pendingGallerySide by remember { mutableStateOf(IdSide.FRONT) }
-
-    fun processRawBitmapForSide(side: IdSide, sourceBmp: Bitmap) {
-        scope.launch {
-            isWorking = true
-            try {
-                val sideData = withContext(Dispatchers.Default) {
-                    val detected = DocumentProcessor.detectDocumentCornersOrNull(sourceBmp, fastMode = false)
-                        ?: defaultIdCardCorners(sourceBmp.width, sourceBmp.height)
-                    val warped = MarkupRenderer.warpIdCardSide(sourceBmp, detected)
-                    IdSideData(sourceBmp, detected, warped)
-                }
-                if (side == IdSide.FRONT) frontSide = sideData else backSide = sideData
-            } catch (t: Throwable) {
-                onError("处理身份证图片失败：${t.message ?: "请重试"}")
-            } finally {
-                isWorking = false
-            }
-        }
-    }
+    var pendingGallerySideName by rememberSaveable { mutableStateOf(IdSide.FRONT.name) }
 
     val singleGalleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            isWorking = true
-            try {
-                val bmp = withContext(Dispatchers.Default) {
-                    val tmpFile = File(BitmapUtils.getCapturesDir(context), "id_${System.currentTimeMillis()}.jpg")
-                    val saved = BitmapUtils.copyAndNormalizeUri(context, uri, tmpFile) ?: error("图片读取失败")
-                    val decoded = BitmapUtils.decodeSampledBitmap(saved.absolutePath, 1800) ?: error("图片解码失败")
-                    saved.delete()
-                    decoded
-                }
-                processRawBitmapForSide(pendingGallerySide, bmp)
-            } catch (t: Throwable) {
-                isWorking = false
-                onError("导入失败：${t.message ?: "请重试"}")
-            }
-        }
-    }
-
-    // 当正反两面都就绪或风格/尺寸切换时，自动合成 A4 预览
-    LaunchedEffect(frontSide, backSide, filterMode, realPhysicalScale) {
-        val f = frontSide ?: run { a4Preview = null; return@LaunchedEffect }
-        val b = backSide ?: run { a4Preview = null; return@LaunchedEffect }
-        isWorking = true
-        try {
-            a4Preview = withContext(Dispatchers.Default) {
-                MarkupRenderer.composeIdCardA4(
-                    frontRaw = f.cardBitmap,
-                    backRaw = b.cardBitmap,
-                    filterMode = filterMode,
-                    realPhysicalScale = realPhysicalScale
-                )
-            }
-        } finally {
-            isWorking = false
+        if (uri != null) {
+            val side = runCatching { IdSide.valueOf(pendingGallerySideName) }.getOrDefault(IdSide.FRONT)
+            onGallerySelected(side, uri)
         }
     }
 
     // 子界面 1：身份证专用引导框拍照
-    val activeCapture = capturingSide
+    val activeCapture = idCard.capturingSide
     if (activeCapture != null) {
         IdCardCameraOverlay(
             side = activeCapture,
-            onClose = { capturingSide = null },
-            onCaptured = { file ->
-                capturingSide = null
-                scope.launch {
-                    isWorking = true
-                    try {
-                        val bmp = withContext(Dispatchers.Default) {
-                            val outFile = File(BitmapUtils.getCapturesDir(context), "id_norm_${System.currentTimeMillis()}.jpg")
-                            val saved = BitmapUtils.normalizeImageFile(file, outFile) ?: error("照片读取失败")
-                            file.delete()
-                            val decoded = BitmapUtils.decodeSampledBitmap(saved.absolutePath, 1800) ?: error("解码失败")
-                            saved.delete()
-                            decoded
-                        }
-                        processRawBitmapForSide(activeCapture, bmp)
-                    } catch (t: Throwable) {
-                        isWorking = false
-                        onError("拍照处理失败：${t.message ?: "请重试"}")
-                    }
-                }
-            },
+            onClose = onCloseCapture,
+            onCaptured = { file -> onPhotoCaptured(activeCapture, file) },
             onError = { msg ->
-                capturingSide = null
+                onCloseCapture()
                 onError(msg)
             }
         )
@@ -233,9 +152,13 @@ fun IdCardScreen(
     }
 
     // 子界面 2：手动微调单面四角
-    val activeCrop = croppingSide
-    val activeCropData = if (activeCrop == IdSide.FRONT) frontSide else if (activeCrop == IdSide.BACK) backSide else null
-    if (activeCrop != null && activeCropData != null) {
+    val activeCrop = idCard.croppingSide
+    val activeCropData = when (activeCrop) {
+        IdSide.FRONT -> idCard.frontSide
+        IdSide.BACK -> idCard.backSide
+        null -> null
+    }
+    if (activeCrop != null && activeCropData != null && !activeCropData.sourceBitmap.isRecycled) {
         var editingCorners by remember(activeCropData) { mutableStateOf(activeCropData.corners) }
         Column(
             modifier = Modifier
@@ -250,7 +173,7 @@ fun IdCardScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { croppingSide = null }) {
+                IconButton(onClick = onCloseCrop) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
                 }
                 Text(
@@ -282,19 +205,7 @@ fun IdCardScreen(
                     .padding(16.dp)
             ) {
                 Button(
-                    onClick = {
-                        val cornersToApply = editingCorners
-                        croppingSide = null
-                        scope.launch {
-                            isWorking = true
-                            val warped = withContext(Dispatchers.Default) {
-                                MarkupRenderer.warpIdCardSide(activeCropData.sourceBitmap, cornersToApply)
-                            }
-                            val updated = activeCropData.copy(corners = cornersToApply, cardBitmap = warped)
-                            if (activeCrop == IdSide.FRONT) frontSide = updated else backSide = updated
-                            isWorking = false
-                        }
-                    },
+                    onClick = { onApplyCrop(activeCrop, editingCorners) },
                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -354,34 +265,34 @@ fun IdCardScreen(
                 ) {
                     IdSlotCard(
                         side = IdSide.FRONT,
-                        data = frontSide,
-                        onCapture = { capturingSide = IdSide.FRONT },
+                        data = idCard.frontSide,
+                        onCapture = { onStartCapture(IdSide.FRONT) },
                         onPickGallery = {
-                            pendingGallerySide = IdSide.FRONT
+                            pendingGallerySideName = IdSide.FRONT.name
                             singleGalleryPicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
-                        onAdjustCrop = { croppingSide = IdSide.FRONT },
+                        onAdjustCrop = { onStartCrop(IdSide.FRONT) },
                         modifier = Modifier.weight(1f)
                     )
                     IdSlotCard(
                         side = IdSide.BACK,
-                        data = backSide,
-                        onCapture = { capturingSide = IdSide.BACK },
+                        data = idCard.backSide,
+                        onCapture = { onStartCapture(IdSide.BACK) },
                         onPickGallery = {
-                            pendingGallerySide = IdSide.BACK
+                            pendingGallerySideName = IdSide.BACK.name
                             singleGalleryPicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
-                        onAdjustCrop = { croppingSide = IdSide.BACK },
+                        onAdjustCrop = { onStartCrop(IdSide.BACK) },
                         modifier = Modifier.weight(1f)
                     )
                 }
 
                 // 合成后的 A4 效果实时预览
-                val preview = a4Preview
+                val preview = idCard.a4Preview
                 if (preview != null && !preview.isRecycled) {
                     Card(
                         shape = RoundedCornerShape(14.dp),
@@ -429,9 +340,9 @@ fun IdCardScreen(
                                     FilterMode.BW_SHARP to "黑白复印风",
                                     FilterMode.ORIGINAL to "原图"
                                 ).forEach { (mode, label) ->
-                                    val selected = filterMode == mode
+                                    val selected = idCard.filterMode == mode
                                     Surface(
-                                        onClick = { filterMode = mode },
+                                        onClick = { onSelectFilter(mode) },
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (selected) PrimaryBlue else SurfaceBg,
                                         modifier = Modifier.weight(1f)
@@ -457,9 +368,9 @@ fun IdCardScreen(
                                     true to "1:1 真实打印尺寸",
                                     false to "放大排版更清晰"
                                 ).forEach { (isReal, label) ->
-                                    val selected = realPhysicalScale == isReal
+                                    val selected = idCard.realPhysicalScale == isReal
                                     Surface(
-                                        onClick = { realPhysicalScale = isReal },
+                                        onClick = { onSelectScale(isReal) },
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (selected) PrimaryBlue.copy(alpha = 0.12f) else SurfaceBg,
                                         border = BorderStroke(
@@ -507,8 +418,8 @@ fun IdCardScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Button(
-                        onClick = { a4Preview?.let(onConfirmA4) },
-                        enabled = a4Preview != null && !isWorking,
+                        onClick = onConfirmA4,
+                        enabled = preview != null && !idCard.isWorking,
                         colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -518,7 +429,7 @@ fun IdCardScreen(
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (a4Preview != null) "生成 A4 项目（可加水印/导出）" else "请先录入身份证正反两面",
+                            text = if (preview != null) "生成 A4 项目（可加水印/导出）" else "请先录入身份证正反两面",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -527,7 +438,7 @@ fun IdCardScreen(
             }
         }
 
-        if (isWorking) {
+        if (idCard.isWorking) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -633,7 +544,7 @@ private fun IdSlotCard(
                 OutlinedButton(
                     onClick = onCapture,
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                    contentPadding = PaddingValues(0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(34.dp)
@@ -643,7 +554,7 @@ private fun IdSlotCard(
                 OutlinedButton(
                     onClick = onPickGallery,
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                    contentPadding = PaddingValues(0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(34.dp)
@@ -671,9 +582,14 @@ private fun IdCardCameraOverlay(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionRequested by remember { mutableStateOf(false) }
+
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { hasPerm = it }
+    ) { granted ->
+        hasPerm = granted
+        permissionRequested = true
+    }
 
     LaunchedEffect(Unit) {
         if (!hasPerm) permLauncher.launch(Manifest.permission.CAMERA)
@@ -684,18 +600,46 @@ private fun IdCardCameraOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFF12151C))
+                .statusBarsPadding()
                 .padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Text("需要相机权限以拍摄身份证", color = Color.White, fontSize = 16.sp)
-            Spacer(Modifier.height(16.dp))
-            Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
-                Text("授予权限")
+            Text(
+                text = "需要相机权限以拍摄身份证",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "所有证件图像处理均在手机本地离线完成，绝不联网上传。",
+                color = Color.White.copy(alpha = 0.7f),
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = {
+                    if (permissionRequested) {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null)
+                        )
+                        context.startActivity(intent)
+                    } else {
+                        permLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(if (permissionRequested) "前往系统设置开启权限" else "授予相机权限")
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             Surface(onClick = onClose, color = Color.Transparent) {
-                Text("返回", color = Color.White.copy(alpha = 0.7f), modifier = Modifier.padding(10.dp))
+                Text("返回", color = Color.White.copy(alpha = 0.75f), modifier = Modifier.padding(10.dp))
             }
         }
         return
@@ -703,6 +647,7 @@ private fun IdCardCameraOverlay(
 
     var torchOn by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
+    var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
 
@@ -710,6 +655,13 @@ private fun IdCardCameraOverlay(
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FIT_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    LaunchedEffect(focusRingPoint) {
+        if (focusRingPoint != null) {
+            delay(900)
+            focusRingPoint = null
         }
     }
 
@@ -807,7 +759,25 @@ private fun IdCardCameraOverlay(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            AndroidView(
+                factory = {
+                    previewView.apply {
+                        setOnTouchListener { v, event ->
+                            if (event.action == MotionEvent.ACTION_UP) {
+                                val point = meteringPointFactory.createPoint(event.x, event.y)
+                                val action = FocusMeteringAction.Builder(point)
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                                cameraRef?.cameraControl?.startFocusAndMetering(action)
+                                focusRingPoint = Offset(event.x, event.y)
+                                v.performClick()
+                            }
+                            true
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val frameW = size.width * 0.84f
                 val frameH = frameW / 1.585f
@@ -820,6 +790,14 @@ private fun IdCardCameraOverlay(
                     cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
                     style = Stroke(width = 2.5.dp.toPx())
                 )
+                focusRingPoint?.let { pt ->
+                    drawCircle(
+                        color = Color(0xFFFFD60A),
+                        radius = 30.dp.toPx(),
+                        center = pt,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
             }
         }
 
@@ -870,19 +848,4 @@ private fun IdCardCameraOverlay(
             }
         }
     }
-}
-
-private fun defaultIdCardCorners(width: Int, height: Int): DocumentCorners {
-    // 默认居中 1.585:1 身份证框，方便即便在白桌上也一步裁切到位
-    val boxW = 0.84f
-    val aspect = width.toFloat() / height.toFloat().coerceAtLeast(1f)
-    val boxH = (boxW * aspect / 1.585f).coerceIn(0.25f, 0.82f)
-    val left = (1f - boxW) / 2f
-    val top = (1f - boxH) / 2f
-    return DocumentCorners(
-        topLeft = NormalizedPoint(left, top),
-        topRight = NormalizedPoint(left + boxW, top),
-        bottomRight = NormalizedPoint(left + boxW, top + boxH),
-        bottomLeft = NormalizedPoint(left, top + boxH)
-    )
 }

@@ -79,6 +79,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.officescan.app.model.DocumentCorners
+import com.officescan.app.model.LiveDetectionHint
 import com.officescan.app.processing.BitmapUtils
 import com.officescan.app.processing.DocumentProcessor
 import com.officescan.app.ui.theme.PrimaryBlue
@@ -107,10 +108,11 @@ private val TrackingFrameColor = Color(0xFFFFCA28)
 @Composable
 fun CameraScreen(
     scannedCount: Int,
+    pendingBurstCount: Int = 0,
     onBack: () -> Unit,
     onPickFromGallery: () -> Unit,
-    onPhotoCaptured: (File) -> Unit,
-    onPhotoCapturedBatch: (File) -> Unit,
+    onPhotoCaptured: (File, LiveDetectionHint?) -> Unit,
+    onPhotoCapturedBatch: (File, LiveDetectionHint?) -> Unit,
     onError: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -589,6 +591,14 @@ fun CameraScreen(
                     .border(4.dp, Color.White, CircleShape)
                     .clickable(enabled = !isCapturing) {
                         val capture = imageCaptureRef ?: return@clickable
+                        val snappedHint = liveDetection?.let { frame ->
+                            if (frame.sourceWidth > 0 && frame.sourceHeight > 0) {
+                                LiveDetectionHint(
+                                    corners = frame.corners,
+                                    frameAspectRatio = frame.sourceWidth.toFloat() / frame.sourceHeight.toFloat()
+                                )
+                            } else null
+                        }
                         isCapturing = true
                         val outFile = File(
                             BitmapUtils.getCapturesDir(context),
@@ -603,9 +613,9 @@ fun CameraScreen(
                                     isCapturing = false
                                     if (batchMode) {
                                         showShutterFlash = true
-                                        onPhotoCapturedBatch(outFile)
+                                        onPhotoCapturedBatch(outFile, snappedHint)
                                     } else {
-                                        onPhotoCaptured(outFile)
+                                        onPhotoCaptured(outFile, snappedHint)
                                     }
                                 }
 
@@ -633,14 +643,19 @@ fun CameraScreen(
                 }
             }
 
-            if (scannedCount > 0) {
+            if (scannedCount > 0 || pendingBurstCount > 0) {
+                val badgeText = when {
+                    scannedCount > 0 && pendingBurstCount > 0 -> "已扫 $scannedCount 页 (+$pendingBurstCount)"
+                    scannedCount > 0 -> "已扫 $scannedCount 页"
+                    else -> "处理中 $pendingBurstCount 页"
+                }
                 Surface(
-                    onClick = onBack,
+                    onClick = { if (scannedCount > 0) onBack() },
                     color = PrimaryBlue,
                     shape = RoundedCornerShape(22.dp)
                 ) {
                     Text(
-                        text = "已扫 $scannedCount 页",
+                        text = badgeText,
                         color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,

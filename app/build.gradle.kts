@@ -12,8 +12,8 @@ android {
         applicationId = "com.officescan.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.6.0"
+        versionCode = 7
+        versionName = "1.7.0"
 
         ndk {
             // 小米 14 Pro 及绝大多数现代安卓手机均为 arm64-v8a，单独保留可大幅减小 APK 体积
@@ -21,14 +21,33 @@ android {
         }
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("RELEASE_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // 开启 R8 代码混淆裁剪与无用资源压缩（自动裁剪未使用的 material-icons-extended 图标并大幅提升 Compose 帧率）
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     compileOptions {
@@ -74,4 +93,7 @@ dependencies {
 
     implementation(libs.androidx.exifinterface)
     implementation(libs.opencv)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

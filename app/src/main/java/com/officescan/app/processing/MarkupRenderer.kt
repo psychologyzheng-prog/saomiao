@@ -21,9 +21,9 @@ import kotlin.math.roundToInt
  */
 object MarkupRenderer {
 
-    // 标准 A4 画布（200 DPI：210mm x 297mm）
-    private const val A4_WIDTH_PX = 1654
-    private const val A4_HEIGHT_PX = 2339
+    // 标准 A4 画布（250 DPI：210mm x 297mm，兼顾高清打印细节与低内存占用）
+    private const val A4_WIDTH_PX = 2067
+    private const val A4_HEIGHT_PX = 2923
 
     // 中国二代身份证标准宽高比：85.6mm / 54.0mm ≈ 1.585
     private const val ID_CARD_ASPECT = 85.6f / 54.0f
@@ -84,7 +84,7 @@ object MarkupRenderer {
         if (strokes.isEmpty() || rectWidth <= 0f || rectHeight <= 0f) return
         val minDim = min(rectWidth, rectHeight)
 
-        val mosaicShader = mosaicBitmap?.let { bmp ->
+        val mosaicShader = mosaicBitmap?.takeIf { !it.isRecycled }?.let { bmp ->
             BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
                 val matrix = Matrix()
                 matrix.setScale(rectWidth / bmp.width.toFloat(), rectHeight / bmp.height.toFloat())
@@ -162,8 +162,8 @@ object MarkupRenderer {
         } else {
             warped
         }
-        // 统一规整为标准身份证横向比例（1010 x 637）
-        val targetW = 1010
+        // 统一规整为标准身份证横向比例（1260 x 795，适配 250 DPI A4 印刷级清晰度）
+        val targetW = 1260
         val targetH = (targetW / ID_CARD_ASPECT).roundToInt()
         val normalized = Bitmap.createScaledBitmap(horizontal, targetW, targetH, true)
         if (normalized !== horizontal) horizontal.recycle()

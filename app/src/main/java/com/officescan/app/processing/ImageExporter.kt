@@ -4,9 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -15,10 +12,8 @@ import androidx.core.content.FileProvider
 import com.officescan.app.model.PdfQuality
 import com.officescan.app.model.ScanPage
 import com.officescan.app.model.WatermarkConfig
-import com.officescan.app.model.WatermarkStyle
 import java.io.File
 import java.io.FileInputStream
-import kotlin.math.min
 
 data class ImageExportResult(
     val baseName: String,
@@ -43,7 +38,9 @@ object ImageExporter {
     ): ImageExportResult {
         require(pages.isNotEmpty()) { "至少需要一页扫描文档才能导出图片" }
 
-        val safeBase = rawBaseName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "扫描文档" }
+        BitmapUtils.cleanStaleCacheFiles(context)
+
+        val safeBase = PdfExporter.sanitizeFileName(rawBaseName)
         val effectiveWatermark = watermark.enabled && watermark.text.isNotBlank()
         val exportDir = BitmapUtils.getExportsDir(context)
 
@@ -63,7 +60,7 @@ object ImageExporter {
             val finalBitmap = if (effectiveWatermark) {
                 val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
                 scaled.recycle()
-                drawImageWatermark(
+                PdfExporter.drawWatermarkOnBitmapCanvas(
                     canvas = Canvas(mutable),
                     width = mutable.width.toFloat(),
                     height = mutable.height.toFloat(),
@@ -99,6 +96,10 @@ object ImageExporter {
             }
         }
 
+        if (shareUris.isEmpty()) {
+            error("没有可导出的有效扫描页面")
+        }
+
         val location = if (savedGalleryCount > 0) {
             "系统相册 / Pictures/简扫PDF"
         } else {
@@ -113,55 +114,6 @@ object ImageExporter {
             totalSizeBytes = totalBytes,
             hasWatermark = effectiveWatermark
         )
-    }
-
-    private fun drawImageWatermark(
-        canvas: Canvas,
-        width: Float,
-        height: Float,
-        text: String,
-        style: WatermarkStyle
-    ) {
-        val scaleRef = min(width, height) / 595f
-        when (style) {
-            WatermarkStyle.BOTTOM_RIGHT -> {
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(165, 78, 89, 105)
-                    textSize = 11.5f * scaleRef
-                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-                    textAlign = Paint.Align.RIGHT
-                }
-                canvas.drawText(text, width - 22f * scaleRef, height - 16f * scaleRef, paint)
-            }
-
-            WatermarkStyle.TILED -> {
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(40, 78, 89, 105)
-                    textSize = 18f * scaleRef
-                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                    textAlign = Paint.Align.CENTER
-                }
-                val textW = paint.measureText(text).coerceAtLeast(90f * scaleRef)
-                val stepX = (textW + 85f * scaleRef).coerceAtLeast(180f * scaleRef)
-                val stepY = 145f * scaleRef
-
-                canvas.save()
-                canvas.rotate(-28f, width / 2f, height / 2f)
-                var row = 0
-                var y = -height * 0.35f
-                while (y < height * 1.35f) {
-                    val xOffset = if (row % 2 == 0) 0f else stepX * 0.5f
-                    var x = -width * 0.35f + xOffset
-                    while (x < width * 1.35f) {
-                        canvas.drawText(text, x, y, paint)
-                        x += stepX
-                    }
-                    y += stepY
-                    row++
-                }
-                canvas.restore()
-            }
-        }
     }
 
     private fun saveImageToGallery(context: Context, sourceFile: File, fileName: String): Boolean {

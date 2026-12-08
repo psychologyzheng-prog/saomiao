@@ -1,6 +1,7 @@
 package com.officescan.app.storage
 
 import android.content.Context
+import android.util.Log
 import com.officescan.app.model.DocumentCorners
 import com.officescan.app.model.FilterMode
 import com.officescan.app.model.MarkupStroke
@@ -14,44 +15,129 @@ import java.io.File
 
 /**
  * 轻量本地项目仓库：将所有扫描项目、页面及手写批注/马赛克轨迹持久化为 JSON，重启 App 不丢失。
+ * 所有磁盘读写均通过内部互斥锁串行化，杜绝并发写入临时文件冲突。
  */
 object DocumentRepository {
 
+    private const val TAG = "DocumentRepository"
     private const val FILE_NAME = "scan_documents.json"
+    private val ioLock = Any()
 
     private fun storeFile(context: Context): File = File(context.filesDir, FILE_NAME)
 
     fun loadDocuments(context: Context): List<ScanDocument> {
-        val file = storeFile(context)
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val root = JSONArray(file.readText(Charsets.UTF_8))
-            val result = ArrayList<ScanDocument>(root.length())
-            for (i in 0 until root.length()) {
-                val obj = root.getJSONObject(i)
-                val pagesArr = obj.optJSONArray("pages") ?: JSONArray()
-                val pages = ArrayList<ScanPage>(pagesArr.length())
-                for (j in 0 until pagesArr.length()) {
-                    val pObj = pagesArr.getJSONObject(j)
-                    val origPath = pObj.optString("originalPath")
-                    val procPath = pObj.optString("processedPath")
-                    if (origPath.isNotBlank() && procPath.isNotBlank() && File(procPath).exists()) {
-                        pages.add(
-                            ScanPage(
-                                id = pObj.getString("id"),
-                                originalPath = origPath,
-                                processedPath = procPath,
-                                corners = parseCorners(pObj.optJSONObject("corners")),
-                                filterMode = runCatching {
-                                    FilterMode.valueOf(pObj.optString("filterMode", FilterMode.COLOR_ENHANCED.name))
-                                }.getOrDefault(FilterMode.COLOR_ENHANCED),
-                                rotationDegrees = pObj.optInt("rotationDegrees", 0),
-                                markups = parseMarkups(pObj.optJSONArray("markups")),
-                                version = pObj.optLong("version", System.currentTimeMillis())
-                            )
-                        )
+        synchronized(ioLock) {
+            val file = storeFile(context)
+            if (!file.exists()) return emptyList()
+            return try {
+                val jsonText = file.readText(Charsets.UTF_8)
+                val scansRoot = File(context.filesDir, "scans").canonicalPath
+                deserializeDocumentsFromJson(
+                    jsonText = jsonText,
+                    pageFileValidator = { origPath, procPath ->
+                        val procExists = File(procPath).exists()
+                        if (!procExists && origPath.isNotBlank()) {
+                            // 清理因异常中断遗留的孤立原图文件
+                            runCatching {
+                                val origFile = File(origPath)
+                                if (origFile.exists() && origFile.canonicalPath.startsWith(scansRoot)) {
+                                    origFile.delete()
+                                }
+                            }
+                        }
+                        procExists
+                    }
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "读取扫描项目索引失败", t)
+                emptyList()
+            }
+        }
+    }
+
+    fun saveDocuments(context: Context, documents: List<ScanDocument>) {
+        synchronized(ioLock) {
+            try {
+                val jsonText = serializeDocumentsToJson(documents)
+                val target = storeFile(context)
+                val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+                tmp.writeText(jsonText, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    val replaced = target.exists() && target.delete() && tmp.renameTo(target)
+                    if (!replaced) {
+                        target.writeText(jsonText, Charsets.UTF_8)
+                        tmp.delete()
                     }
                 }
+            } catch (t: Throwable) {
+                Log.e(TAG, "保存扫描项目索引失败", t)
+            }
+        }
+    }
+
+    internal fun serializeDocumentsToJson(documents: List<ScanDocument>): String {
+        val root = JSONArray()
+        documents.forEach { doc ->
+            val docObj = JSONObject().apply {
+                put("id", doc.id)
+                put("title", doc.title)
+                put("createdAt", doc.createdAt)
+                put("updatedAt", doc.updatedAt)
+                val pagesArr = JSONArray()
+                doc.pages.forEach { page ->
+                    pagesArr.put(
+                        JSONObject().apply {
+                            put("id", page.id)
+                            put("originalPath", page.originalPath)
+                            put("processedPath", page.processedPath)
+                            put("corners", encodeCorners(page.corners))
+                            put("filterMode", page.filterMode.name)
+                            put("rotationDegrees", page.rotationDegrees)
+                            put("markups", encodeMarkups(page.markups))
+                            put("version", page.version)
+                        }
+                    )
+                }
+                put("pages", pagesArr)
+            }
+            root.put(docObj)
+        }
+        return root.toString()
+    }
+
+    internal fun deserializeDocumentsFromJson(
+        jsonText: String,
+        pageFileValidator: (origPath: String, procPath: String) -> Boolean = { _, _ -> true }
+    ): List<ScanDocument> {
+        if (jsonText.isBlank()) return emptyList()
+        val root = JSONArray(jsonText)
+        val result = ArrayList<ScanDocument>(root.length())
+        for (i in 0 until root.length()) {
+            val obj = root.getJSONObject(i)
+            val pagesArr = obj.optJSONArray("pages") ?: JSONArray()
+            val pages = ArrayList<ScanPage>(pagesArr.length())
+            for (j in 0 until pagesArr.length()) {
+                val pObj = pagesArr.getJSONObject(j)
+                val origPath = pObj.optString("originalPath")
+                val procPath = pObj.optString("processedPath")
+                if (origPath.isNotBlank() && procPath.isNotBlank() && pageFileValidator(origPath, procPath)) {
+                    pages.add(
+                        ScanPage(
+                            id = pObj.getString("id"),
+                            originalPath = origPath,
+                            processedPath = procPath,
+                            corners = parseCorners(pObj.optJSONObject("corners")),
+                            filterMode = runCatching {
+                                FilterMode.valueOf(pObj.optString("filterMode", FilterMode.COLOR_ENHANCED.name))
+                            }.getOrDefault(FilterMode.COLOR_ENHANCED),
+                            rotationDegrees = pObj.optInt("rotationDegrees", 0),
+                            markups = parseMarkups(pObj.optJSONArray("markups")),
+                            version = pObj.optLong("version", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            if (pages.isNotEmpty()) {
                 result.add(
                     ScanDocument(
                         id = obj.getString("id"),
@@ -62,46 +148,8 @@ object DocumentRepository {
                     )
                 )
             }
-            result.sortedByDescending { it.updatedAt }
-        }.getOrDefault(emptyList())
-    }
-
-    fun saveDocuments(context: Context, documents: List<ScanDocument>) {
-        runCatching {
-            val root = JSONArray()
-            documents.forEach { doc ->
-                val docObj = JSONObject().apply {
-                    put("id", doc.id)
-                    put("title", doc.title)
-                    put("createdAt", doc.createdAt)
-                    put("updatedAt", doc.updatedAt)
-                    val pagesArr = JSONArray()
-                    doc.pages.forEach { page ->
-                        pagesArr.put(
-                            JSONObject().apply {
-                                put("id", page.id)
-                                put("originalPath", page.originalPath)
-                                put("processedPath", page.processedPath)
-                                put("corners", encodeCorners(page.corners))
-                                put("filterMode", page.filterMode.name)
-                                put("rotationDegrees", page.rotationDegrees)
-                                put("markups", encodeMarkups(page.markups))
-                                put("version", page.version)
-                            }
-                        )
-                    }
-                    put("pages", pagesArr)
-                }
-                root.put(docObj)
-            }
-            val target = storeFile(context)
-            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(root.toString(), Charsets.UTF_8)
-                tmp.delete()
-            }
         }
+        return result.sortedByDescending { it.updatedAt }
     }
 
     private fun encodeCorners(corners: DocumentCorners): JSONObject {

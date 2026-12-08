@@ -15,7 +15,9 @@ import kotlin.math.max
  */
 object BitmapUtils {
 
-    const val MAX_WORKING_DIMENSION = 2400
+    const val MAX_WORKING_DIMENSION = 3200
+    private const val EXPORT_CACHE_TTL_MS = 24L * 60 * 60 * 1000
+    private const val CAPTURE_CACHE_TTL_MS = 2L * 60 * 60 * 1000
 
     fun getScansDir(context: Context): File {
         return File(context.filesDir, "scans").apply { mkdirs() }
@@ -27,6 +29,24 @@ object BitmapUtils {
 
     fun getExportsDir(context: Context): File {
         return File(context.cacheDir, "exports").apply { mkdirs() }
+    }
+
+    /**
+     * 清理过期的拍摄临时文件与导出分享缓存，避免长期使用无限占用存储空间，同时保留近期导出供微信/钉钉异步读取。
+     */
+    fun cleanStaleCacheFiles(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        runCatching {
+            File(context.cacheDir, "captures").listFiles()?.forEach { file ->
+                if (file.isFile && nowMs - file.lastModified() > CAPTURE_CACHE_TTL_MS) {
+                    file.delete()
+                }
+            }
+            File(context.cacheDir, "exports").listFiles()?.forEach { file ->
+                if (file.isFile && nowMs - file.lastModified() > EXPORT_CACHE_TTL_MS) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     /**

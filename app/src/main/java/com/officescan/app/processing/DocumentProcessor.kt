@@ -20,6 +20,7 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -36,14 +37,19 @@ object DocumentProcessor {
 
     private const val DETECTION_MAX_EDGE = 640.0
     private const val FAST_DETECTION_MAX_EDGE = 320.0
-    private const val WARP_MAX_EDGE = 2400.0
+    private const val WARP_MAX_EDGE = 3200.0
+
+    internal const val TOUCH_TOP = 1
+    internal const val TOUCH_BOTTOM = 2
+    internal const val TOUCH_LEFT = 4
+    internal const val TOUCH_RIGHT = 8
 
     private data class QuadCandidate(
         val points: Array<Point>,
         val score: Double
     )
 
-    private data class Line2D(
+    internal data class Line2D(
         val vx: Double,
         val vy: Double,
         val x0: Double,
@@ -463,7 +469,7 @@ object DocumentProcessor {
      * 检查 4 个角点的邻边置信度与角度规整度。若恰好 1 个角点（如左上装订翻折角）异常，
      * 而其余 3 个角点及两条对边清晰可靠，则用这 3 个点推算定位第 4 个点。
      */
-    private fun repairOccludedCornerFromThreeGood(
+    internal fun repairOccludedCornerFromThreeGood(
         quad: Array<Point>,
         edgeHits: DoubleArray,
         imgW: Int,
@@ -667,7 +673,7 @@ object DocumentProcessor {
         }
     }
 
-    private fun completePentagonToQuads(
+    internal fun completePentagonToQuads(
         pent: Array<Point>,
         imgW: Int,
         imgH: Int,
@@ -910,14 +916,14 @@ object DocumentProcessor {
         val w = source.width.toDouble()
         val h = source.height.toDouble()
 
-        val ordered = orderPoints(
-            arrayOf(
-                Point(corners.topLeft.x * w, corners.topLeft.y * h),
-                Point(corners.topRight.x * w, corners.topRight.y * h),
-                Point(corners.bottomRight.x * w, corners.bottomRight.y * h),
-                Point(corners.bottomLeft.x * w, corners.bottomLeft.y * h)
-            )
+        val rawPts = arrayOf(
+            Point(corners.topLeft.x * w, corners.topLeft.y * h),
+            Point(corners.topRight.x * w, corners.topRight.y * h),
+            Point(corners.bottomRight.x * w, corners.bottomRight.y * h),
+            Point(corners.bottomLeft.x * w, corners.bottomLeft.y * h)
         )
+        // 若传入四角本身已是顺时针凸四边形（如用户手动微调大倾角票据），保留其明确角点顺序，仅在自交/乱序时重排
+        val ordered = if (isConvexClockwiseQuad(rawPts)) rawPts else orderPoints(rawPts)
 
         val widthTop = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
         val widthBottom = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
@@ -926,9 +932,13 @@ object DocumentProcessor {
 
         val rawW = max(widthTop, widthBottom).coerceAtLeast(100.0)
         val rawH = max(heightLeft, heightRight).coerceAtLeast(100.0)
+        val wRatio = max(widthTop, widthBottom) / min(widthTop, widthBottom).coerceAtLeast(1.0)
+        val hRatio = max(heightLeft, heightRight) / min(heightLeft, heightRight).coerceAtLeast(1.0)
 
-        // 3D 物理长宽比恢复（Zhang & He 透视比例算法）：解决大斜角俯拍导致文档被压扁/拉长的问题
-        val trueAspect = estimateTrueRectAspectRatio(ordered, w, h)
+        // 仅在存在明显斜拍梯形透视（对边长度差 > 8%）时启用 3D 长宽比恢复，正俯拍直接保持原始精准比例
+        val trueAspect = if (max(wRatio, hRatio) > 1.08) {
+            estimateTrueRectAspectRatio(ordered, w, h)
+        } else null
         var targetW = rawW
         var targetH = rawH
         if (trueAspect != null) {
@@ -987,7 +997,7 @@ object DocumentProcessor {
     /**
      * 基于单目相机中心投影几何（Zhang & He），从四个梯形角点反推出纸张真实的 3D 物理宽高比（W/H）。
      */
-    private fun estimateTrueRectAspectRatio(
+    internal fun estimateTrueRectAspectRatio(
         ordered: Array<Point>,
         imgW: Double,
         imgH: Double
@@ -1043,8 +1053,9 @@ object DocumentProcessor {
     }
 
     /**
-     * 视觉文字行自动摆正（水平投影方差最大化，精度 ±0.2°）：
-     * 即使纸张折角遮挡或原件打印歪斜，也能在 ~10ms 内检测文字行角度并自动拉正到 0° 水平。
+     * 视觉文字行自动摆正（无偏相邻行跳变能量最大化，精度 ±0.2°）：
+     * - 仅取中心 60%×60% 纯正文区域，完全避开左上角折页黑线与四周边缘
+     * - 评分仅统计旋转后无角部裁剪干扰的中间行相邻差平方和 sum((r[y+1]-r[y])^2)，彻底杜绝大角度偏差误转
      */
     private fun autoDeskewTextLines(source: Bitmap, fillWhite: Boolean): Bitmap {
         val rgba = Mat()
@@ -1059,9 +1070,9 @@ object DocumentProcessor {
             Utils.bitmapToMat(source, rgba)
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-            // 取中心 76% 区域，完全避开折角、回形针和边缘阴影干扰
-            val mx = (gray.cols() * 0.12).roundToInt().coerceAtLeast(1)
-            val my = (gray.rows() * 0.12).roundToInt().coerceAtLeast(1)
+            // 取中心 60%×60% 纯正文区域，彻底避开左上角折页黑线与页边
+            val mx = (gray.cols() * 0.20).roundToInt().coerceAtLeast(1)
+            val my = (gray.rows() * 0.20).roundToInt().coerceAtLeast(1)
             val rw = (gray.cols() - mx * 2).coerceAtLeast(32)
             val rh = (gray.rows() - my * 2).coerceAtLeast(32)
             val sub = Mat(gray, Rect(mx, my, rw, rh))
@@ -1071,7 +1082,7 @@ object DocumentProcessor {
                 sub.release()
             }
 
-            val scale = minOf(1.0, 280.0 / max(roiGray.cols(), roiGray.rows()))
+            val scale = minOf(1.0, 260.0 / max(roiGray.cols(), roiGray.rows()))
             Imgproc.resize(
                 roiGray,
                 small,
@@ -1086,19 +1097,19 @@ object DocumentProcessor {
 
             Imgproc.threshold(small, invBinary, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
             val inkRatio = Core.countNonZero(invBinary).toDouble() / (invBinary.cols() * invBinary.rows())
-            // 空白页或大块图片直接跳过，避免误旋转
-            if (inkRatio < 0.015 || inkRatio > 0.45) return source
+            if (inkRatio < 0.02 || inkRatio > 0.40) return source
 
             Imgproc.dilate(invBinary, connected, hKernel)
 
-            val zeroScore = computeHorizontalProjectionScore(connected, 0.0)
+            val zeroScore = computeRowTransitionEnergy(connected, 0.0)
+            if (zeroScore <= 1e-6) return source
             var bestAngle = 0.0
             var bestScore = zeroScore
 
-            // 第一阶段粗搜：-10° ~ +10°，步长 1°
-            var angle = -10.0
-            while (angle <= 10.01) {
-                val s = computeHorizontalProjectionScore(connected, angle)
+            // 粗搜：-8° ~ +8°，步长 1°
+            var angle = -8.0
+            while (angle <= 8.01) {
+                val s = computeRowTransitionEnergy(connected, angle)
                 if (s > bestScore) {
                     bestScore = s
                     bestAngle = angle
@@ -1106,11 +1117,11 @@ object DocumentProcessor {
                 angle += 1.0
             }
 
-            // 第二阶段精搜：最佳角度附近 ±1°，步长 0.2°
+            // 精搜：最佳角度附近 ±1°，步长 0.2°
             val coarseBest = bestAngle
             angle = coarseBest - 1.0
             while (angle <= coarseBest + 1.01) {
-                val s = computeHorizontalProjectionScore(connected, angle)
+                val s = computeRowTransitionEnergy(connected, angle)
                 if (s > bestScore) {
                     bestScore = s
                     bestAngle = angle
@@ -1118,8 +1129,8 @@ object DocumentProcessor {
                 angle += 0.2
             }
 
-            // 只有明显倾斜（>= 0.5°）且文字行对齐度提升显著（> 6%）才执行旋转摆正
-            if (abs(bestAngle) < 0.5 || bestScore <= zeroScore * 1.06) {
+            // 严格门槛：倾角 >= 0.7° 且水平对齐清晰度显著优于 0°（提升 >= 15%）才执行摆正，原本就正的页面绝不误转
+            if (abs(bestAngle) < 0.7 || bestScore <= zeroScore * 1.15) {
                 return source
             }
 
@@ -1209,38 +1220,43 @@ object DocumentProcessor {
             val statsArr = IntArray(numLabels * 5)
             stats.get(0, 0, statsArr)
 
-            // 找出接触图像最外沿 3 像素的所有连通块编号
-            val touchesBorder = BooleanArray(numLabels)
+            // 按边分别记录接触图像最外沿 3 像素的连通块掩码（区分上下左右贴边）
+            val touchMask = IntArray(numLabels)
             val borderThickness = 3
             for (y in 0 until sh) {
-                val isTopOrBottom = y < borderThickness || y >= sh - borderThickness
                 val rowOff = y * sw
-                if (isTopOrBottom) {
+                if (y < borderThickness) {
                     for (x in 0 until sw) {
                         val lbl = labelsArr[rowOff + x]
-                        if (lbl > 0) touchesBorder[lbl] = true
+                        if (lbl > 0) touchMask[lbl] = touchMask[lbl] or TOUCH_TOP
                     }
-                } else {
-                    for (x in 0 until borderThickness) {
-                        val l1 = labelsArr[rowOff + x]
-                        if (l1 > 0) touchesBorder[l1] = true
-                        val l2 = labelsArr[rowOff + (sw - 1 - x)]
-                        if (l2 > 0) touchesBorder[l2] = true
+                }
+                if (y >= sh - borderThickness) {
+                    for (x in 0 until sw) {
+                        val lbl = labelsArr[rowOff + x]
+                        if (lbl > 0) touchMask[lbl] = touchMask[lbl] or TOUCH_BOTTOM
                     }
+                }
+                for (x in 0 until borderThickness) {
+                    val l1 = labelsArr[rowOff + x]
+                    if (l1 > 0) touchMask[l1] = touchMask[l1] or TOUCH_LEFT
+                    val l2 = labelsArr[rowOff + (sw - 1 - x)]
+                    if (l2 > 0) touchMask[l2] = touchMask[l2] or TOUCH_RIGHT
                 }
             }
 
-            // 仅标记「贴边且局限于边缘/角落区域（宽 <= 14% 或 高 <= 14%）」的杂质块
-            val maxEdgeW = (sw * 0.14).roundToInt()
-            val maxEdgeH = (sh * 0.14).roundToInt()
+            // 按接触边方向校验向页内侵入深度，仅擦除紧贴边缘的细条或角落小三角，绝不误擦延伸进页面的正文横线或贴边文字
             val shouldWipe = BooleanArray(numLabels)
             var hasAnythingToWipe = false
             for (lbl in 1 until numLabels) {
-                if (!touchesBorder[lbl]) continue
+                val mask = touchMask[lbl]
+                if (mask == 0) continue
                 val base = lbl * 5
+                val compLeft = statsArr[base + Imgproc.CC_STAT_LEFT]
+                val compTop = statsArr[base + Imgproc.CC_STAT_TOP]
                 val compW = statsArr[base + Imgproc.CC_STAT_WIDTH]
                 val compH = statsArr[base + Imgproc.CC_STAT_HEIGHT]
-                if (compW <= maxEdgeW || compH <= maxEdgeH) {
+                if (shouldWipeBorderComponent(mask, compLeft, compTop, compW, compH, sw, sh)) {
                     shouldWipe[lbl] = true
                     hasAnythingToWipe = true
                 }
@@ -1296,13 +1312,16 @@ object DocumentProcessor {
         }
     }
 
-    private fun computeHorizontalProjectionScore(binaryText: Mat, angleDeg: Double): Double {
+    /**
+     * 无偏文字行水平对齐评分：
+     * 只截取旋转后完全无角部空白裁切的中间 70% 区域，计算相邻行投影差的平方和 sum((r[y+1]-r[y])^2)。
+     * 文字行越水平，行与行之间的黑白交替跳变越剧烈，得分达到尖锐最大值；空白区贡献为 0，零大角度偏置。
+     */
+    private fun computeRowTransitionEnergy(binaryText: Mat, angleDeg: Double): Double {
         val center = Point(binaryText.cols() / 2.0, binaryText.rows() / 2.0)
         val rotMat = Imgproc.getRotationMatrix2D(center, angleDeg, 1.0)
         val rotated = Mat()
         val rowSums = Mat()
-        val mean = MatOfDouble()
-        val stddev = MatOfDouble()
         return try {
             Imgproc.warpAffine(
                 binaryText,
@@ -1313,16 +1332,30 @@ object DocumentProcessor {
                 Core.BORDER_CONSTANT,
                 Scalar(0.0)
             )
-            Core.reduce(rotated, rowSums, 1, Core.REDUCE_SUM, CvType.CV_32F)
-            Core.meanStdDev(rowSums, mean, stddev)
-            val sd = stddev.toArray().firstOrNull() ?: 0.0
-            sd * sd
+            val ix = (rotated.cols() * 0.15).roundToInt().coerceAtLeast(1)
+            val iy = (rotated.rows() * 0.15).roundToInt().coerceAtLeast(1)
+            val iw = (rotated.cols() - ix * 2).coerceAtLeast(16)
+            val ih = (rotated.rows() - iy * 2).coerceAtLeast(16)
+            val inner = Mat(rotated, Rect(ix, iy, iw, ih))
+            try {
+                Core.reduce(inner, rowSums, 1, Core.REDUCE_SUM, CvType.CV_32F)
+            } finally {
+                inner.release()
+            }
+            val n = rowSums.rows()
+            if (n < 4) return 0.0
+            val vals = FloatArray(n)
+            rowSums.get(0, 0, vals)
+            var energy = 0.0
+            for (i in 0 until n - 1) {
+                val diff = (vals[i + 1] - vals[i]).toDouble()
+                energy += diff * diff
+            }
+            energy
         } finally {
             rotMat.release()
             rotated.release()
             rowSums.release()
-            mean.release()
-            stddev.release()
         }
     }
 
@@ -1505,17 +1538,103 @@ object DocumentProcessor {
         }
     }
 
-    private fun orderPoints(points: Array<Point>): Array<Point> {
-        val sortedBySum = points.sortedBy { it.x + it.y }
-        val topLeft = sortedBySum.first()
-        val bottomRight = sortedBySum.last()
+    /**
+     * 判断贴边非白连通块是否属于边缘漏底细条或角落折角黑三角：
+     * - 单边细条：必须整体局限在对应边界 4.5% 厚度带内；
+     * - 双邻边角落块：必须同时接触相邻两条边，且整体局限在 13%×13% 角落区域内。
+     */
+    internal fun shouldWipeBorderComponent(
+        touchMask: Int,
+        compLeft: Int,
+        compTop: Int,
+        compW: Int,
+        compH: Int,
+        sw: Int,
+        sh: Int
+    ): Boolean {
+        if (touchMask == 0 || sw <= 0 || sh <= 0) return false
+        val maxStripW = (sw * 0.045).roundToInt().coerceAtLeast(4)
+        val maxStripH = (sh * 0.045).roundToInt().coerceAtLeast(4)
+        val maxCornerW = (sw * 0.13).roundToInt().coerceAtLeast(8)
+        val maxCornerH = (sh * 0.13).roundToInt().coerceAtLeast(8)
 
-        val remaining = points.filter { it !== topLeft && it !== bottomRight }
-        val sortedByDiff = remaining.sortedBy { it.y - it.x }
-        val topRight = sortedByDiff.first()
-        val bottomLeft = sortedByDiff.last()
+        val touchesTop = (touchMask and TOUCH_TOP) != 0
+        val touchesBottom = (touchMask and TOUCH_BOTTOM) != 0
+        val touchesLeft = (touchMask and TOUCH_LEFT) != 0
+        val touchesRight = (touchMask and TOUCH_RIGHT) != 0
 
-        return arrayOf(topLeft, topRight, bottomRight, bottomLeft)
+        if (touchesTop && (compTop + compH) <= maxStripH) return true
+        if (touchesBottom && compTop >= sh - maxStripH) return true
+        if (touchesLeft && (compLeft + compW) <= maxStripW) return true
+        if (touchesRight && compLeft >= sw - maxStripW) return true
+
+        if (touchesTop && touchesLeft && (compLeft + compW) <= maxCornerW && (compTop + compH) <= maxCornerH) return true
+        if (touchesTop && touchesRight && compLeft >= sw - maxCornerW && (compTop + compH) <= maxCornerH) return true
+        if (touchesBottom && touchesLeft && (compLeft + compW) <= maxCornerW && compTop >= sh - maxCornerH) return true
+        if (touchesBottom && touchesRight && compLeft >= sw - maxCornerW && compTop >= sh - maxCornerH) return true
+
+        return false
+    }
+
+    /**
+     * 校验 4 个顶点在屏幕坐标系（x 向右、y 向下）中是否已构成严格顺时针凸四边形（无自交领结）。
+     */
+    internal fun isConvexClockwiseQuad(points: Array<Point>): Boolean {
+        if (points.size != 4) return false
+        for (i in 0 until 4) {
+            val p0 = points[i]
+            val p1 = points[(i + 1) % 4]
+            val p2 = points[(i + 2) % 4]
+            val e1x = p1.x - p0.x
+            val e1y = p1.y - p0.y
+            val e2x = p2.x - p1.x
+            val e2y = p2.y - p1.y
+            val cross = e1x * e2y - e1y * e2x
+            if (cross <= 1e-3) return false
+        }
+        return true
+    }
+
+    /**
+     * 基于质心极角顺时针排序 + 外接包围盒四角距离最小化匹配（左上、右上、右下、左下）：
+     * - 从几何上彻底杜绝 x+y / y-x 启发式在大倾角或窄长票据下产生自交领结四边形；
+     * - 对任意宽高比在 (-45°, +45°) 倾斜范围内均能无歧义还原四个角位。
+     */
+    internal fun orderPoints(points: Array<Point>): Array<Point> {
+        require(points.size == 4) { "orderPoints requires exactly 4 points" }
+        val cx = points.sumOf { it.x } * 0.25
+        val cy = points.sumOf { it.y } * 0.25
+        val cw = points.sortedBy { atan2(it.y - cy, it.x - cx) }
+
+        val minX = cw.minOf { it.x }
+        val maxX = cw.maxOf { it.x }
+        val minY = cw.minOf { it.y }
+        val maxY = cw.maxOf { it.y }
+        val aabbCorners = arrayOf(
+            Point(minX, minY),
+            Point(maxX, minY),
+            Point(maxX, maxY),
+            Point(minX, maxY)
+        )
+
+        var bestShift = 0
+        var bestCost = Double.MAX_VALUE
+        for (shift in 0 until 4) {
+            var cost = 0.0
+            for (i in 0 until 4) {
+                val p = cw[(shift + i) % 4]
+                val target = aabbCorners[i]
+                val dx = p.x - target.x
+                val dy = p.y - target.y
+                cost += dx * dx + dy * dy
+            }
+            if (cost < bestCost) {
+                bestCost = cost
+                bestShift = shift
+            }
+        }
+
+        return Array(4) { i -> cw[(bestShift + i) % 4] }
     }
 
     private fun toNormalizedCorners(ordered: Array<Point>, width: Float, height: Float): DocumentCorners {
