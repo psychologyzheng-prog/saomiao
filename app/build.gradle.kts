@@ -12,8 +12,8 @@ android {
         applicationId = "com.officescan.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.5.0"
+        versionCode = 6
+        versionName = "1.6.0"
 
         ndk {
             // 小米 14 Pro 及绝大多数现代安卓手机均为 arm64-v8a，单独保留可大幅减小 APK 体积

@@ -50,6 +50,11 @@ object DocumentProcessor {
         val y0: Double
     )
 
+    private data class FittedEdge(
+        val line: Line2D,
+        val hitRatio: Double
+    )
+
     /**
      * 自动识别文档四个角点（返回归一化坐标）。若未能检测到纸张，返回默认安全内缩框。
      */
@@ -118,6 +123,9 @@ object DocumentProcessor {
             collectFromCenterRoiOtsu(paperScore, invert = false, paperScore, lChannel, imgW, imgH, fastMode, candidates)
             collectFromCenterRoiOtsu(lChannel, invert = false, paperScore, lChannel, imgW, imgH, fastMode, candidates)
             collectFromCenterRoiOtsu(sChannel, invert = true, paperScore, lChannel, imgW, imgH, fastMode, candidates)
+
+            // 策略 1B（专治装订页翻折连体）：用折缝暗影强边缘把白纸前景掩码切开，分离翻起页与当前主页面
+            collectFromEdgeSlicedPaperMask(paperScore, lChannel, imgW, imgH, fastMode, candidates)
 
             // 策略 2：实时与拍照模式均运行高速多通道 Canny 边缘（对灰桌/白桌/阴影不均场景极准）
             val edgeChannels = if (fastMode) listOf(lChannel, bChannel) else listOf(lChannel, aChannel, bChannel)
@@ -216,6 +224,66 @@ object DocumentProcessor {
         }
     }
 
+    /**
+     * 装订页分离策略：在白纸 Otsu 前景掩码中扣掉强折缝边缘，使翻折起来的上一页与当前主页面分离成独立轮廓。
+     */
+    private fun collectFromEdgeSlicedPaperMask(
+        paperScore: Mat,
+        lChannel: Mat,
+        imgW: Int,
+        imgH: Int,
+        fastMode: Boolean,
+        out: MutableList<QuadCandidate>
+    ) {
+        val marginX = (imgW * 0.13).roundToInt().coerceAtLeast(1)
+        val marginY = (imgH * 0.13).roundToInt().coerceAtLeast(1)
+        val roiW = (imgW - marginX * 2).coerceAtLeast(16)
+        val roiH = (imgH - marginY * 2).coerceAtLeast(16)
+
+        val roi = Mat(paperScore, Rect(marginX, marginY, roiW, roiH))
+        val roiTmp = Mat()
+        val paperMask = Mat()
+        val blurredL = Mat()
+        val creaseEdges = Mat()
+        val invEdges = Mat()
+        val sliced = Mat()
+        val edgeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        val openKernel = Imgproc.getStructuringElement(
+            Imgproc.MORPH_RECT,
+            Size(if (fastMode) 5.0 else 7.0, if (fastMode) 5.0 else 7.0)
+        )
+
+        try {
+            val thresh = Imgproc.threshold(
+                roi,
+                roiTmp,
+                0.0,
+                255.0,
+                Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU
+            )
+            Imgproc.threshold(paperScore, paperMask, thresh, 255.0, Imgproc.THRESH_BINARY)
+
+            Imgproc.GaussianBlur(lChannel, blurredL, Size(3.0, 3.0), 0.0)
+            Imgproc.Canny(blurredL, creaseEdges, 28.0, 88.0)
+            Imgproc.dilate(creaseEdges, creaseEdges, edgeKernel)
+            Core.bitwise_not(creaseEdges, invEdges)
+
+            Core.bitwise_and(paperMask, invEdges, sliced)
+            Imgproc.morphologyEx(sliced, sliced, Imgproc.MORPH_OPEN, openKernel)
+            extractCandidatesFromContours(sliced, paperScore, lChannel, imgW, imgH, out)
+        } finally {
+            roi.release()
+            roiTmp.release()
+            paperMask.release()
+            blurredL.release()
+            creaseEdges.release()
+            invEdges.release()
+            sliced.release()
+            edgeKernel.release()
+            openKernel.release()
+        }
+    }
+
     private fun collectFromMultiChannelCanny(
         channels: List<Mat>,
         paperScore: Mat,
@@ -284,24 +352,27 @@ object DocumentProcessor {
 
             val searchHalfPx = if (fastMode) 12 else 18
             val sampleCount = if (fastMode) 18 else 26
-            val fittedLines = ArrayList<Line2D>(4)
+            val fittedEdges = ArrayList<FittedEdge>(4)
 
             for (edgeIdx in 0 until 4) {
                 val pStart = initial[edgeIdx]
                 val pEnd = initial[(edgeIdx + 1) % 4]
-                val line = fitSingleEdgeLine(pStart, pEnd, gradMag, imgW, imgH, searchHalfPx, sampleCount)
+                val edge = fitSingleEdgeLine(pStart, pEnd, gradMag, imgW, imgH, searchHalfPx, sampleCount)
                     ?: return null
-                fittedLines.add(line)
+                fittedEdges.add(edge)
             }
 
             // 依次求相邻两条拟合直线的交点：
             // Top(0) ∩ Left(3) = TL, Top(0) ∩ Right(1) = TR, Right(1) ∩ Bottom(2) = BR, Bottom(2) ∩ Left(3) = BL
-            val tl = intersectLines(fittedLines[3], fittedLines[0]) ?: return null
-            val tr = intersectLines(fittedLines[0], fittedLines[1]) ?: return null
-            val br = intersectLines(fittedLines[1], fittedLines[2]) ?: return null
-            val bl = intersectLines(fittedLines[2], fittedLines[3]) ?: return null
+            val tl = intersectLines(fittedEdges[3].line, fittedEdges[0].line) ?: return null
+            val tr = intersectLines(fittedEdges[0].line, fittedEdges[1].line) ?: return null
+            val br = intersectLines(fittedEdges[1].line, fittedEdges[2].line) ?: return null
+            val bl = intersectLines(fittedEdges[2].line, fittedEdges[3].line) ?: return null
 
-            return arrayOf(tl, tr, br, bl)
+            val quad = arrayOf(tl, tr, br, bl)
+            val hitRatios = DoubleArray(4) { i -> fittedEdges[i].hitRatio }
+            // 三点定第四点：若 3 个角清晰规整，仅 1 个角被翻折页/手指破坏，则由其余 3 点自动推算精修第 4 点
+            return repairOccludedCornerFromThreeGood(quad, hitRatios, imgW, imgH)
         } catch (_: Throwable) {
             return null
         } finally {
@@ -323,7 +394,7 @@ object DocumentProcessor {
         imgH: Int,
         searchHalfPx: Int,
         sampleCount: Int
-    ): Line2D? {
+    ): FittedEdge? {
         val dx = p2.x - p1.x
         val dy = p2.y - p1.y
         val len = hypot(dx, dy)
@@ -352,7 +423,6 @@ object DocumentProcessor {
                 if (sx !in 1 until (imgW - 1) || sy !in 1 until (imgH - 1)) continue
                 gradMag.get(sy, sx, pixelBuf)
                 val g = pixelBuf[0].toDouble()
-                // 略微偏好靠近初始位置的强边缘，避免跳到远处的无关桌面线条
                 val weighted = g * (1.0 - abs(offset) / (searchHalfPx * 2.8))
                 if (weighted > bestGrad) {
                     bestGrad = weighted
@@ -366,9 +436,10 @@ object DocumentProcessor {
             }
         }
 
-        // 至少一半采样点命中明显边缘才拟合直线，否则保留原始边
-        if (peakPoints.size < sampleCount / 2) {
-            return Line2D(dx / len, dy / len, p1.x, p1.y)
+        val hitRatio = peakPoints.size.toDouble() / sampleCount.coerceAtLeast(1)
+        // 哪怕某条边有一半被装订页盖住，只要剩余 >= 1/3（且至少 6 点）清晰可见，就能用可见段拟合出真实纸边直线
+        if (peakPoints.size < max(6, sampleCount / 3)) {
+            return FittedEdge(Line2D(dx / len, dy / len, p1.x, p1.y), hitRatio)
         }
 
         val ptsMat = MatOfPoint2f(*peakPoints.toTypedArray())
@@ -377,11 +448,80 @@ object DocumentProcessor {
             Imgproc.fitLine(ptsMat, lineMat, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
             val arr = FloatArray(4)
             lineMat.get(0, 0, arr)
-            Line2D(arr[0].toDouble(), arr[1].toDouble(), arr[2].toDouble(), arr[3].toDouble())
+            FittedEdge(
+                line = Line2D(arr[0].toDouble(), arr[1].toDouble(), arr[2].toDouble(), arr[3].toDouble()),
+                hitRatio = hitRatio
+            )
         } finally {
             ptsMat.release()
             lineMat.release()
         }
+    }
+
+    /**
+     * 三点定第四点修复：
+     * 检查 4 个角点的邻边置信度与角度规整度。若恰好 1 个角点（如左上装订翻折角）异常，
+     * 而其余 3 个角点及两条对边清晰可靠，则用这 3 个点推算定位第 4 个点。
+     */
+    private fun repairOccludedCornerFromThreeGood(
+        quad: Array<Point>,
+        edgeHits: DoubleArray,
+        imgW: Int,
+        imgH: Int
+    ): Array<Point> {
+        val angles = DoubleArray(4) { i ->
+            cornerAngleDegrees(quad[(i + 3) % 4], quad[i], quad[(i + 1) % 4])
+        }
+        // 边索引：0=Top(0-1), 1=Right(1-2), 2=Bottom(2-3), 3=Left(3-0)
+        // 角 i 的两条邻边为 edge[(i + 3) % 4] 和 edge[i]；对角 (i + 2) % 4 的两条邻边为清晰主边
+        var worstIdx = -1
+        var worstScore = Double.MAX_VALUE
+
+        for (i in 0 until 4) {
+            val adjEdgeA = edgeHits[(i + 3) % 4]
+            val adjEdgeB = edgeHits[i]
+            val oppEdgeA = edgeHits[(i + 1) % 4]
+            val oppEdgeB = edgeHits[(i + 2) % 4]
+            val angleErr = abs(angles[i] - 90.0)
+            val oppAngleErr = abs(angles[(i + 2) % 4] - 90.0)
+
+            val otherTwoStable = oppEdgeA >= 0.55 && oppEdgeB >= 0.55 && oppAngleErr <= 16.0
+            val thisCornerCorrupted = (adjEdgeA < 0.48 && adjEdgeB < 0.48) ||
+                (angleErr > 22.0 && min(adjEdgeA, adjEdgeB) < 0.58)
+
+            if (otherTwoStable && thisCornerCorrupted) {
+                val cornerConfidence = (adjEdgeA + adjEdgeB) - angleErr * 0.03
+                if (cornerConfidence < worstScore) {
+                    worstScore = cornerConfidence
+                    worstIdx = i
+                }
+            }
+        }
+
+        if (worstIdx == -1) return quad
+
+        val pNext = quad[(worstIdx + 1) % 4]
+        val pOpp = quad[(worstIdx + 2) % 4]
+        val pPrev = quad[(worstIdx + 3) % 4]
+        val predicted = Point(
+            pNext.x + pPrev.x - pOpp.x,
+            pNext.y + pPrev.y - pOpp.y
+        )
+
+        if (predicted.x !in (-imgW * 0.04)..(imgW * 1.04) ||
+            predicted.y !in (-imgH * 0.04)..(imgH * 1.04)
+        ) {
+            return quad
+        }
+
+        val repaired = quad.copyOf()
+        repaired[worstIdx] = predicted
+        // 仅在推算后的 4 角整体更接近矩形时采纳，避免误改正常透视
+        val oldErr = (0 until 4).sumOf { abs(angles[it] - 90.0) }
+        val newErr = (0 until 4).sumOf {
+            abs(cornerAngleDegrees(repaired[(it + 3) % 4], repaired[it], repaired[(it + 1) % 4]) - 90.0)
+        }
+        return if (newErr < oldErr - 4.0) repaired else quad
     }
 
     private fun intersectLines(l1: Line2D, l2: Line2D): Point? {
@@ -399,16 +539,20 @@ object DocumentProcessor {
         imgW: Int,
         imgH: Int
     ): Boolean {
-        val maxDrift = max(imgW, imgH) * 0.08
+        val normalDrift = max(imgW, imgH) * 0.08
+        val repairedCornerMaxDrift = max(imgW, imgH) * 0.24
+        var largeDriftCount = 0
         for (i in 0 until 4) {
             val p = refined[i]
-            if (p.x < -imgW * 0.03 || p.x > imgW * 1.03 || p.y < -imgH * 0.03 || p.y > imgH * 1.03) {
+            if (p.x < -imgW * 0.04 || p.x > imgW * 1.04 || p.y < -imgH * 0.04 || p.y > imgH * 1.04) {
                 return false
             }
-            if (hypot(p.x - initial[i].x, p.y - initial[i].y) > maxDrift) {
-                return false
-            }
+            val drift = hypot(p.x - initial[i].x, p.y - initial[i].y)
+            if (drift > repairedCornerMaxDrift) return false
+            if (drift > normalDrift) largeDriftCount++
         }
+        // 允许最多 1 个被遮挡/翻折的角点做较大幅度回正（三点定第四点），其余 3 点保持稳定
+        if (largeDriftCount > 1) return false
         for (i in 0 until 4) {
             val angle = cornerAngleDegrees(refined[(i + 3) % 4], refined[i], refined[(i + 1) % 4])
             if (angle < 44.0 || angle > 136.0) return false
@@ -440,11 +584,13 @@ object DocumentProcessor {
                 val area = Imgproc.contourArea(contour)
                 if (area < imageArea * 0.08 || area > imageArea * 0.94) continue
 
-                val quad = fitQuadToContour(contour, area) ?: continue
-                val ordered = orderPoints(quad)
-                val score = evaluateCandidate(ordered, paperScore, lChannel, imgW, imgH)
-                if (score > 0.0) {
-                    out.add(QuadCandidate(ordered, score))
+                val candidateQuads = fitQuadsFromContour(contour, area, imgW, imgH)
+                for (quad in candidateQuads) {
+                    val ordered = orderPoints(quad)
+                    val score = evaluateCandidate(ordered, paperScore, lChannel, imgW, imgH)
+                    if (score > 0.0) {
+                        out.add(QuadCandidate(ordered, score))
+                    }
                 }
             }
         } finally {
@@ -453,43 +599,103 @@ object DocumentProcessor {
         }
     }
 
-    private fun fitQuadToContour(contour: MatOfPoint, contourArea: Double): Array<Point>? {
+    /**
+     * 同时支持标准 4 角纸张与「装订页翻折/缺一角的 5 边形纸张」：
+     * 当凸包简化为 5 边形（4 条真纸边 + 1 条斜折边）时，自动跳过斜折边、延长其余 4 条真纸边求交点还原被遮挡的第 4 角！
+     */
+    private fun fitQuadsFromContour(
+        contour: MatOfPoint,
+        contourArea: Double,
+        imgW: Int,
+        imgH: Int
+    ): List<Array<Point>> {
+        val results = ArrayList<Array<Point>>(3)
         val hullIndices = MatOfInt()
         try {
             Imgproc.convexHull(contour, hullIndices)
             val srcPts = contour.toArray()
             val idxArr = hullIndices.toArray()
-            if (idxArr.size < 4) return null
+            if (idxArr.size < 4) return results
 
             val hullPts = Array(idxArr.size) { i -> srcPts[idxArr[i]] }
             val hull2f = MatOfPoint2f(*hullPts)
             val approx = MatOfPoint2f()
             try {
                 val peri = Imgproc.arcLength(hull2f, true)
+
+                // 1) 标准 4 顶点逼近
                 var eps = 0.015
+                var foundQuad = false
                 while (eps <= 0.09) {
                     Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
                     val pts = approx.toArray()
                     if (pts.size == 4) {
-                        return pts
+                        results.add(pts)
+                        foundQuad = true
+                        break
                     }
                     eps += 0.008
                 }
 
-                val rotatedRect = Imgproc.minAreaRect(hull2f)
-                val rectArea = rotatedRect.size.width * rotatedRect.size.height
-                if (rectArea > 0.0 && (contourArea / rectArea) > 0.86) {
-                    val boxPts = Array(4) { Point() }
-                    rotatedRect.points(boxPts)
-                    return boxPts
+                // 2) 缺角 5 边形补全（专门针对左上角装订页翻折把一角斜切掉的情况）
+                for (pentEps in listOf(0.018, 0.028, 0.04)) {
+                    Imgproc.approxPolyDP(hull2f, approx, pentEps * peri, true)
+                    val pts = approx.toArray()
+                    if (pts.size == 5) {
+                        completePentagonToQuads(pts, imgW, imgH, results)
+                        break
+                    }
                 }
-                return null
+
+                // 3) 兜底：轮廓高度接近矩形时取最小外接矩形
+                if (!foundQuad && results.isEmpty()) {
+                    val rotatedRect = Imgproc.minAreaRect(hull2f)
+                    val rectArea = rotatedRect.size.width * rotatedRect.size.height
+                    if (rectArea > 0.0 && (contourArea / rectArea) > 0.84) {
+                        val boxPts = Array(4) { Point() }
+                        rotatedRect.points(boxPts)
+                        results.add(boxPts)
+                    }
+                }
+                return results
             } finally {
                 hull2f.release()
                 approx.release()
             }
         } finally {
             hullIndices.release()
+        }
+    }
+
+    private fun completePentagonToQuads(
+        pent: Array<Point>,
+        imgW: Int,
+        imgH: Int,
+        out: MutableList<Array<Point>>
+    ) {
+        val edgeLines = Array(5) { i ->
+            val p1 = pent[i]
+            val p2 = pent[(i + 1) % 5]
+            val dx = p2.x - p1.x
+            val dy = p2.y - p1.y
+            val len = hypot(dx, dy).coerceAtLeast(1e-5)
+            Line2D(dx / len, dy / len, p1.x, p1.y)
+        }
+
+        // 轮流跳过 5 条边中的 1 条（假定它是装订翻折形成的斜切边），用其余 4 条边按顺序求交点
+        for (skip in 0 until 5) {
+            val kept = Array(4) { k -> edgeLines[(skip + 1 + k) % 5] }
+            val c0 = intersectLines(kept[3], kept[0]) ?: continue
+            val c1 = intersectLines(kept[0], kept[1]) ?: continue
+            val c2 = intersectLines(kept[1], kept[2]) ?: continue
+            val c3 = intersectLines(kept[2], kept[3]) ?: continue
+            val quad = arrayOf(c0, c1, c2, c3)
+            val allInRange = quad.all { p ->
+                p.x in (-imgW * 0.08)..(imgW * 1.08) && p.y in (-imgH * 0.08)..(imgH * 1.08)
+            }
+            if (allInRange) {
+                out.add(quad)
+            }
         }
     }
 
