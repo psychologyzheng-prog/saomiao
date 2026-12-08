@@ -1026,7 +1026,8 @@ object DocumentProcessor {
         if (k2 <= 0.1 || k3 <= 0.1) return null
 
         val maxDim = max(imgW, imgH)
-        val defaultF = maxDim * 0.84
+        // 现代手机主摄等效约 23~24mm（4:3 传感器焦距约为长边的 0.68 倍），确保单灭点正坐俯拍时物理比例精准
+        val defaultF = maxDim * 0.68
         val minF2 = (maxDim * 0.45).pow(2)
         val maxF2 = (maxDim * 2.4).pow(2)
 

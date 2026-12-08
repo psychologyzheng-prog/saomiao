@@ -197,32 +197,51 @@ class OfficeScannerCoreTest {
     fun estimateTrueRectAspectRatio_recoversA4ProportionUnder3DPerspective() {
         val imgW = 1200.0
         val imgH = 1600.0
-        val f = 1050.0
         val u0 = imgW * 0.5
         val v0 = imgH * 0.5
-
-        // 真实 A4 纸张（210mm x 297mm，比例 0.7071），绕 X 轴后倾 34° 形成明显上窄下宽梯形
         val wPhys = 210.0
         val hPhys = 297.0
-        val tilt = Math.toRadians(34.0)
+        val trueRatio = wPhys / hPhys
+
+        // 场景 1：单灭点正坐前倾俯拍（绕 X 轴倾斜 34°，等效 23mm 手机主摄 f=1050）
+        val f1 = 1050.0
+        val tiltX = Math.toRadians(34.0)
         val zCenter = 520.0
-
-        fun project(px: Double, py: Double): Point {
-            val y3d = py * cos(tilt)
-            val z3d = zCenter - py * sin(tilt)
-            return Point(u0 + f * (px / z3d), v0 + f * (y3d / z3d))
+        fun projectPitchOnly(px: Double, py: Double): Point {
+            val y3d = py * cos(tiltX)
+            val z3d = zCenter - py * sin(tiltX)
+            return Point(u0 + f1 * (px / z3d), v0 + f1 * (y3d / z3d))
         }
-
-        val quad = arrayOf(
-            project(-wPhys / 2, -hPhys / 2), // TL（远端，更窄）
-            project(wPhys / 2, -hPhys / 2),  // TR
-            project(wPhys / 2, hPhys / 2),   // BR（近端，更宽）
-            project(-wPhys / 2, hPhys / 2)   // BL
+        val pitchQuad = arrayOf(
+            projectPitchOnly(-wPhys / 2, -hPhys / 2),
+            projectPitchOnly(wPhys / 2, -hPhys / 2),
+            projectPitchOnly(wPhys / 2, hPhys / 2),
+            projectPitchOnly(-wPhys / 2, hPhys / 2)
         )
+        val pitchEstimated = DocumentProcessor.estimateTrueRectAspectRatio(pitchQuad, imgW, imgH)
+        assertNotNull(pitchEstimated)
+        assertEquals(trueRatio, pitchEstimated!!, 0.025)
 
-        val estimated = DocumentProcessor.estimateTrueRectAspectRatio(quad, imgW, imgH)
-        assertNotNull(estimated)
-        assertEquals(wPhys / hPhys, estimated!!, 0.03)
+        // 场景 2：双灭点任意斜侧角俯拍（同时绕 X/Y 轴旋转，闭式反解真实焦距 f^2 精确还原比例）
+        val rx = Math.toRadians(26.0)
+        val ry = Math.toRadians(18.0)
+        val f2 = 1180.0
+        fun projectOblique(px: Double, py: Double): Point {
+            val x1 = px * cos(ry)
+            val z1 = -px * sin(ry)
+            val y2 = py * cos(rx) - z1 * sin(rx)
+            val z2 = 560.0 + py * sin(rx) + z1 * cos(rx)
+            return Point(u0 + f2 * (x1 / z2), v0 + f2 * (y2 / z2))
+        }
+        val obliqueQuad = arrayOf(
+            projectOblique(-wPhys / 2, -hPhys / 2),
+            projectOblique(wPhys / 2, -hPhys / 2),
+            projectOblique(wPhys / 2, hPhys / 2),
+            projectOblique(-wPhys / 2, hPhys / 2)
+        )
+        val obliqueEstimated = DocumentProcessor.estimateTrueRectAspectRatio(obliqueQuad, imgW, imgH)
+        assertNotNull(obliqueEstimated)
+        assertEquals(trueRatio, obliqueEstimated!!, 0.01)
     }
 
     @Test

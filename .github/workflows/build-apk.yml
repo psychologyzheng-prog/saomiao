@@ -31,10 +31,10 @@ jobs:
           gradle-version: '8.10.2'
 
       - name: 运行算法与持久化单元测试
-        run: gradle testDebugUnitTest --no-daemon
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: 编译 R8 瘦身优化版 Release APK（适配小米 14 Pro arm64）
-        run: gradle assembleRelease --no-daemon
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: 重命名 APK 方便识别
         run: cp app/build/outputs/apk/release/app-release.apk 简扫PDF-arm64.apk
