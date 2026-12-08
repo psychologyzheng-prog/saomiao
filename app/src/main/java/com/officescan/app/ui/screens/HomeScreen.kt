@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.officescan.app.model.ExportFormat
+import com.officescan.app.model.FilterMode
 import com.officescan.app.model.PdfQuality
 import com.officescan.app.model.ScanDocument
 import com.officescan.app.model.ScanPage
@@ -108,12 +110,14 @@ fun DocumentDetailScreen(
     onRotatePage: (String) -> Unit,
     onMovePage: (Int, Int) -> Unit,
     onDeletePage: (String) -> Unit,
+    onApplyFilterToAll: (FilterMode) -> Unit,
     onExport: (ExportFormat, String, PdfQuality, WatermarkConfig) -> Unit,
     onDismissExportResult: () -> Unit
 ) {
     val context = LocalContext.current
     var showExportDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showBatchFilterDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -169,6 +173,19 @@ fun DocumentDetailScreen(
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
+                }
+
+                if (document.pages.size >= 2) {
+                    TextButton(onClick = { showBatchFilterDialog = true }) {
+                        Icon(
+                            Icons.Rounded.AutoFixHigh,
+                            contentDescription = "统一滤镜",
+                            tint = PrimaryBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("统一滤镜", color = PrimaryBlue, fontSize = 13.sp)
+                    }
                 }
             }
         }
@@ -255,6 +272,44 @@ fun DocumentDetailScreen(
             onConfirm = { newTitle ->
                 showRenameDialog = false
                 onRenameDocument(newTitle)
+            }
+        )
+    }
+
+    if (showBatchFilterDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatchFilterDialog = false },
+            title = { Text("全部页面统一应用滤镜", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "将对当前项目的全部 ${document.pages.size} 页生效（保留手写批注与马赛克）。",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    FilterMode.entries.forEach { mode ->
+                        Surface(
+                            onClick = {
+                                showBatchFilterDialog = false
+                                onApplyFilterToAll(mode)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = SurfaceBg,
+                            border = BorderStroke(1.dp, DividerLight),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(mode.label, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(mode.description, color = TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBatchFilterDialog = false }) {
+                    Text("取消")
+                }
             }
         )
     }
@@ -601,6 +656,34 @@ private fun ExportDocumentDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Spacer(Modifier.height(8.dp))
+                    // 常用办公水印快捷一键填入
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "仅日期" to defaultWatermarkDate,
+                            "内部归档" to "$defaultWatermarkDate 仅限内部归档",
+                            "办理业务" to "$defaultWatermarkDate 仅限办理业务使用"
+                        ).forEach { (chipLabel, presetText) ->
+                            Surface(
+                                onClick = { watermarkText = presetText },
+                                shape = RoundedCornerShape(8.dp),
+                                color = PrimaryBlue.copy(alpha = 0.08f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = chipLabel,
+                                    color = PrimaryBlue,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

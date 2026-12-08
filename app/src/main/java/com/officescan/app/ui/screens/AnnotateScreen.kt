@@ -6,7 +6,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -201,42 +202,46 @@ fun AnnotateScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(imageRect) {
-                        detectDragGestures(
-                            onDragStart = { start ->
-                                if (imageRect.width <= 0f || imageRect.height <= 0f) return@detectDragGestures
-                                if (!imageRect.contains(start)) return@detectDragGestures
-                                val norm = NormalizedPoint(
-                                    x = ((start.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f),
-                                    y = ((start.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
-                                )
-                                activeStroke = MarkupStroke(
-                                    type = latestTool,
-                                    colorArgb = latestColor,
-                                    widthFraction = if (latestTool == MarkupType.PEN) latestPenWidth else latestMosaicWidth,
-                                    points = listOf(norm)
-                                )
-                            },
-                            onDrag = { change, _ ->
-                                val current = activeStroke ?: return@detectDragGestures
-                                if (imageRect.width <= 0f || imageRect.height <= 0f) return@detectDragGestures
-                                change.consume()
-                                val pos = change.position
-                                val norm = NormalizedPoint(
-                                    x = ((pos.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f),
-                                    y = ((pos.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
-                                )
-                                activeStroke = current.copy(points = current.points + norm)
-                            },
-                            onDragEnd = {
-                                activeStroke?.let { finished ->
-                                    strokes = strokes + finished
+                        // 使用底层指针事件零延迟落笔，彻底消除系统 touchSlop 导致的中文签字起笔漏划问题
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (imageRect.width <= 0f || imageRect.height <= 0f) return@awaitEachGesture
+                            if (!imageRect.contains(down.position)) return@awaitEachGesture
+                            down.consume()
+
+                            fun toNorm(pos: androidx.compose.ui.geometry.Offset) = NormalizedPoint(
+                                x = ((pos.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f),
+                                y = ((pos.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+                            )
+
+                            val tool = latestTool
+                            var currentStroke = MarkupStroke(
+                                type = tool,
+                                colorArgb = latestColor,
+                                widthFraction = if (tool == MarkupType.PEN) latestPenWidth else latestMosaicWidth,
+                                points = listOf(toNorm(down.position))
+                            )
+                            activeStroke = currentStroke
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
                                 }
-                                activeStroke = null
-                            },
-                            onDragCancel = {
-                                activeStroke = null
+                                change.consume()
+                                val nextPt = toNorm(change.position)
+                                val lastPt = currentStroke.points.last()
+                                if (kotlin.math.hypot(nextPt.x - lastPt.x, nextPt.y - lastPt.y) > 0.002f) {
+                                    currentStroke = currentStroke.copy(points = currentStroke.points + nextPt)
+                                    activeStroke = currentStroke
+                                }
                             }
-                        )
+
+                            strokes = strokes + currentStroke
+                            activeStroke = null
+                        }
                     }
             ) {
                 if (imageRect.width <= 0f || imageRect.height <= 0f) return@Canvas

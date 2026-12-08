@@ -133,6 +133,7 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                         onRotatePage = viewModel::rotatePageInActiveDocument,
                         onMovePage = viewModel::movePageInActiveDocument,
                         onDeletePage = viewModel::deletePageInActiveDocument,
+                        onApplyFilterToAll = viewModel::applyFilterToAllPagesInActiveDocument,
                         onExport = viewModel::exportActiveDocument,
                         onDismissExportResult = viewModel::dismissExportResult
                     )
@@ -154,6 +155,7 @@ private fun OfficeScannerApp(viewModel: ScanViewModel = viewModel()) {
                 onBack = viewModel::exitCamera,
                 onPickFromGallery = { launchGallery(false) },
                 onPhotoCaptured = viewModel::onPhotoCaptured,
+                onPhotoCapturedBatch = viewModel::onPhotoCapturedBatch,
                 onError = viewModel::reportError
             )
 

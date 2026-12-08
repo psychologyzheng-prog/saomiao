@@ -622,7 +622,12 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     fun rotateEditorPreview() {
         _uiState.update {
             val next = (it.editor.rotationDegrees + 90) % 360
-            it.copy(editor = it.editor.copy(rotationDegrees = next))
+            it.copy(
+                editor = it.editor.copy(
+                    rotationDegrees = next,
+                    markups = rotateMarkupsClockwise90(it.editor.markups)
+                )
+            )
         }
         refreshEditorPreview()
     }
@@ -787,7 +792,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                             updatedAt = System.currentTimeMillis(),
                             pages = d.pages.map { p ->
                                 if (p.id == pageId) {
-                                    p.copy(rotationDegrees = nextRotation, version = System.currentTimeMillis())
+                                    p.copy(
+                                        rotationDegrees = nextRotation,
+                                        markups = rotateMarkupsClockwise90(p.markups),
+                                        version = System.currentTimeMillis()
+                                    )
                                 } else p
                             }
                         )
@@ -915,6 +924,145 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * 极速连拍模式：不离开相机页面，后台自动切边去阴影并直接追加到当前项目（或自动创建新项目）。
+     */
+    fun onPhotoCapturedBatch(capturedFile: File) {
+        viewModelScope.launch {
+            try {
+                val context = getApplication<Application>()
+                val scansDir = BitmapUtils.getScansDir(context)
+                val pageId = UUID.randomUUID().toString()
+                val origFile = File(scansDir, "${pageId}_orig.jpg")
+                val procFile = File(scansDir, "${pageId}_proc.jpg")
+
+                val savedPage = withContext(Dispatchers.Default) {
+                    val normalized = BitmapUtils.normalizeImageFile(capturedFile, origFile)
+                        ?: error("无法读取拍摄的图片")
+                    capturedFile.delete()
+                    val source = BitmapUtils.decodeSampledBitmap(normalized.absolutePath)
+                        ?: error("图片解码失败")
+                    try {
+                        val corners = DocumentProcessor.detectDocumentCorners(source)
+                        val processed = DocumentProcessor.processPage(
+                            source = source,
+                            corners = corners,
+                            filterMode = FilterMode.COLOR_ENHANCED,
+                            rotationDegrees = 0
+                        )
+                        try {
+                            BitmapUtils.saveJpeg(processed, procFile, 92)
+                        } finally {
+                            processed.recycle()
+                        }
+                        ScanPage(
+                            id = pageId,
+                            originalPath = origFile.absolutePath,
+                            processedPath = procFile.absolutePath,
+                            corners = corners,
+                            filterMode = FilterMode.COLOR_ENHANCED,
+                            rotationDegrees = 0
+                        )
+                    } finally {
+                        source.recycle()
+                    }
+                }
+
+                val (updatedDocs, targetDocId) = appendPagesToActiveOrNew(_uiState.value, listOf(savedPage))
+                _uiState.update {
+                    it.copy(
+                        documents = updatedDocs,
+                        activeDocumentId = targetDocId
+                    )
+                }
+                persistDocuments(updatedDocs)
+            } catch (t: Throwable) {
+                capturedFile.delete()
+                _uiState.update {
+                    it.copy(errorMessage = "连拍页处理失败：${t.message ?: "请重试"}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 对当前项目内的全部页面一键统一应用指定滤镜（同时保留每页已有的手写批注与马赛克）。
+     */
+    fun applyFilterToAllPagesInActiveDocument(mode: FilterMode) {
+        val doc = _uiState.value.activeDocument ?: return
+        if (doc.pages.isEmpty()) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "正在统一应用「${mode.label}」...") }
+            try {
+                val updatedPages = ArrayList<ScanPage>(doc.pages.size)
+                doc.pages.forEachIndexed { index, page ->
+                    _uiState.update {
+                        it.copy(busyMessage = "正在应用「${mode.label}」（${index + 1}/${doc.pages.size}）...")
+                    }
+                    val updatedPage = withContext(Dispatchers.Default) {
+                        val fullOrig = BitmapUtils.decodeSampledBitmap(page.originalPath)
+                            ?: return@withContext page
+                        try {
+                            val processed = DocumentProcessor.processPage(
+                                source = fullOrig,
+                                corners = page.corners,
+                                filterMode = mode,
+                                rotationDegrees = page.rotationDegrees,
+                                markups = page.markups
+                            )
+                            try {
+                                BitmapUtils.saveJpeg(processed, File(page.processedPath), 93)
+                            } finally {
+                                processed.recycle()
+                            }
+                            page.copy(filterMode = mode, version = System.currentTimeMillis())
+                        } finally {
+                            fullOrig.recycle()
+                        }
+                    }
+                    updatedPages.add(updatedPage)
+                }
+
+                val updatedDocs = _uiState.value.documents.map { d ->
+                    if (d.id == doc.id) {
+                        d.copy(pages = updatedPages, updatedAt = System.currentTimeMillis())
+                    } else d
+                }
+                _uiState.update {
+                    it.copy(
+                        documents = updatedDocs,
+                        isBusy = false,
+                        busyMessage = ""
+                    )
+                }
+                persistDocuments(updatedDocs)
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        errorMessage = "批量切换滤镜失败：${t.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun rotateMarkupsClockwise90(markups: List<MarkupStroke>): List<MarkupStroke> {
+        if (markups.isEmpty()) return markups
+        return markups.map { stroke ->
+            stroke.copy(
+                points = stroke.points.map { p ->
+                    com.officescan.app.model.NormalizedPoint(
+                        x = (1f - p.y).coerceIn(0f, 1f),
+                        y = p.x.coerceIn(0f, 1f)
+                    )
+                }
+            )
         }
     }
 

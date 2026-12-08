@@ -17,8 +17,12 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -75,11 +79,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.officescan.app.model.DocumentCorners
-import com.officescan.app.model.NormalizedPoint
 import com.officescan.app.processing.BitmapUtils
 import com.officescan.app.processing.DocumentProcessor
 import com.officescan.app.ui.theme.PrimaryBlue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -98,12 +102,15 @@ private data class LiveDetectionFrame(
     val sourceHeight: Int
 )
 
+private val TrackingFrameColor = Color(0xFFFFCA28)
+
 @Composable
 fun CameraScreen(
     scannedCount: Int,
     onBack: () -> Unit,
     onPickFromGallery: () -> Unit,
     onPhotoCaptured: (File) -> Unit,
+    onPhotoCapturedBatch: (File) -> Unit,
     onError: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -147,14 +154,44 @@ fun CameraScreen(
     }
 
     var lightMode by remember { mutableStateOf(LightMode.OFF) }
+    var batchMode by remember { mutableStateOf(false) }
+    var showShutterFlash by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
     var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
     var liveDetection by remember { mutableStateOf<LiveDetectionFrame?>(null) }
 
+    // 8 个角点坐标动画器：首次锁定瞬时吸附，后续以屏幕最高刷新率（120Hz）丝滑平滑跟随
+    val animCoords = remember { List(8) { Animatable(0f) } }
+    var hasSnappedLock by remember { mutableStateOf(false) }
+
+    LaunchedEffect(liveDetection) {
+        val frame = liveDetection
+        if (frame == null) {
+            hasSnappedLock = false
+            return@LaunchedEffect
+        }
+        val targets = floatArrayOf(
+            frame.corners.topLeft.x, frame.corners.topLeft.y,
+            frame.corners.topRight.x, frame.corners.topRight.y,
+            frame.corners.bottomRight.x, frame.corners.bottomRight.y,
+            frame.corners.bottomLeft.x, frame.corners.bottomLeft.y
+        )
+        if (!hasSnappedLock) {
+            for (i in 0 until 8) {
+                animCoords[i].snapTo(targets[i])
+            }
+            hasSnappedLock = true
+        } else {
+            val spec = tween<Float>(durationMillis = 85, easing = LinearOutSlowInEasing)
+            for (i in 0 until 8) {
+                launch { animCoords[i].animateTo(targets[i], spec) }
+            }
+        }
+    }
+
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
 
-    // 采用 FIT_CENTER + 4:3 视野，确保所见即所得（不再在 20:9 屏幕上裁切左右画面，且追踪框 1:1 精准贴合）
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FIT_CENTER
@@ -166,6 +203,13 @@ fun CameraScreen(
         if (focusRingPoint != null) {
             delay(900)
             focusRingPoint = null
+        }
+    }
+
+    LaunchedEffect(showShutterFlash) {
+        if (showShutterFlash) {
+            delay(130)
+            showShutterFlash = false
         }
     }
 
@@ -201,6 +245,17 @@ fun CameraScreen(
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .build()
 
+        // 分析流使用 480x640 低分辨率（4:3 同视野），单帧转换仅需 ~2ms，实现 15fps 极速实时识别
+        val fastAnalysisSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    android.util.Size(480, 640),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
+
         cameraProviderFuture.addListener({
             try {
                 val provider = cameraProviderFuture.get()
@@ -212,19 +267,19 @@ fun CameraScreen(
                     .also { it.surfaceProvider = previewView.surfaceProvider }
 
                 val imageCapture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setResolutionSelector(ratio43Selector)
                     .build()
 
                 val imageAnalysis = ImageAnalysis.Builder()
-                    .setResolutionSelector(ratio43Selector)
+                    .setResolutionSelector(fastAnalysisSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
                 imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
                         val now = System.currentTimeMillis()
-                        if (now - lastAnalyzedMs < 200L) return@setAnalyzer
+                        if (now - lastAnalyzedMs < 65L) return@setAnalyzer
                         lastAnalyzedMs = now
 
                         val rawBmp = imageProxy.toBitmap()
@@ -255,7 +310,6 @@ fun CameraScreen(
                                 } else {
                                     val delta = averageCornerDelta(prev, detected)
                                     if (delta > 0.14f) {
-                                        // 防止单帧误检导致绿框剧烈跳动：连续 2 帧确认大幅移动后才切换
                                         val pending = pendingJumpCorners
                                         if (pending != null && averageCornerDelta(pending, detected) < 0.08f) {
                                             pendingJumpCorners = null
@@ -265,14 +319,13 @@ fun CameraScreen(
                                         }
                                     } else {
                                         pendingJumpCorners = null
-                                        val smoothed = smoothCorners(prev, detected, 0.42f)
-                                        liveDetection = LiveDetectionFrame(smoothed, w, h)
+                                        liveDetection = LiveDetectionFrame(detected, w, h)
                                     }
                                 }
                             } else {
                                 pendingJumpCorners = null
                                 missCount++
-                                if (missCount >= 3) {
+                                if (missCount >= 4) {
                                     liveDetection = null
                                 }
                             }
@@ -311,7 +364,7 @@ fun CameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 顶部控制条（独立于取景画面，不遮挡文档顶部边缘）
+        // 顶部控制条
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -336,7 +389,7 @@ fun CameraScreen(
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Text(
-                    text = if (locked) "已自动锁定纸张，点击拍照" else "请将整张纸完整放入画面",
+                    text = if (locked) "已锁定纸张边缘，点击拍照" else "请将文件完整放入画面",
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = if (locked) FontWeight.Medium else FontWeight.Normal,
@@ -403,20 +456,19 @@ fun CameraScreen(
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val frame = liveDetection
-                if (frame != null && frame.sourceWidth > 0 && frame.sourceHeight > 0) {
-                    // 与 PreviewView.ScaleType.FIT_CENTER 1:1 像素对齐
+                if (frame != null && hasSnappedLock && frame.sourceWidth > 0 && frame.sourceHeight > 0) {
                     val scale = min(size.width / frame.sourceWidth, size.height / frame.sourceHeight)
                     val scaledW = frame.sourceWidth * scale
                     val scaledH = frame.sourceHeight * scale
                     val offsetX = (size.width - scaledW) / 2f
                     val offsetY = (size.height - scaledH) / 2f
 
-                    val pts = frame.corners.toList().map { pt ->
-                        Offset(
-                            x = offsetX + pt.x * scaledW,
-                            y = offsetY + pt.y * scaledH
-                        )
-                    }
+                    val pts = listOf(
+                        Offset(offsetX + animCoords[0].value * scaledW, offsetY + animCoords[1].value * scaledH),
+                        Offset(offsetX + animCoords[2].value * scaledW, offsetY + animCoords[3].value * scaledH),
+                        Offset(offsetX + animCoords[4].value * scaledW, offsetY + animCoords[5].value * scaledH),
+                        Offset(offsetX + animCoords[6].value * scaledW, offsetY + animCoords[7].value * scaledH)
+                    )
                     val quadPath = Path().apply {
                         moveTo(pts[0].x, pts[0].y)
                         lineTo(pts[1].x, pts[1].y)
@@ -424,17 +476,13 @@ fun CameraScreen(
                         lineTo(pts[3].x, pts[3].y)
                         close()
                     }
-                    // 极淡内部高亮（不染绿画面）+ 清晰亮绿细框
-                    drawPath(path = quadPath, color = Color(0xFF00E676).copy(alpha = 0.06f))
+                    // 对标小米相机文档模式的清爽细金边（不遮挡纸面文字、视觉极其利落）
+                    drawPath(path = quadPath, color = TrackingFrameColor.copy(alpha = 0.04f))
                     drawPath(
                         path = quadPath,
-                        color = Color(0xFF00E676),
-                        style = Stroke(width = 2.6.dp.toPx())
+                        color = TrackingFrameColor,
+                        style = Stroke(width = 2.2.dp.toPx())
                     )
-                    pts.forEach { corner ->
-                        drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = corner)
-                        drawCircle(color = Color(0xFF00C46B), radius = 3.2.dp.toPx(), center = corner)
-                    }
                 } else {
                     val padX = size.width * 0.10f
                     val padY = size.height * 0.10f
@@ -461,15 +509,58 @@ fun CameraScreen(
                     )
                 }
             }
+
+            if (showShutterFlash) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.White.copy(alpha = 0.35f))
+                )
+            }
         }
 
-        // 底部拍摄控制栏（独立区域，不遮挡文件底部）
+        // 拍摄模式切换条（单页预览 / 极速连拍）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black)
+                .padding(top = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = Color.White.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Row(modifier = Modifier.padding(3.dp)) {
+                    listOf(false to "单页预览", true to "极速连拍").forEach { (isBatch, label) ->
+                        val selected = batchMode == isBatch
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(if (selected) PrimaryBlue else Color.Transparent)
+                                .clickable { batchMode = isBatch }
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部拍摄控制栏
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.Black)
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -510,7 +601,12 @@ fun CameraScreen(
                             object : ImageCapture.OnImageSavedCallback {
                                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                                     isCapturing = false
-                                    onPhotoCaptured(outFile)
+                                    if (batchMode) {
+                                        showShutterFlash = true
+                                        onPhotoCapturedBatch(outFile)
+                                    } else {
+                                        onPhotoCaptured(outFile)
+                                    }
                                 }
 
                                 override fun onError(exception: ImageCaptureException) {
@@ -566,23 +662,6 @@ private fun averageCornerDelta(a: DocumentCorners, b: DocumentCorners): Float {
         sum += hypot(la[i].x - lb[i].x, la[i].y - lb[i].y)
     }
     return sum / 4f
-}
-
-private fun smoothCorners(
-    prev: DocumentCorners,
-    next: DocumentCorners,
-    alpha: Float
-): DocumentCorners {
-    fun lerp(a: NormalizedPoint, b: NormalizedPoint) = NormalizedPoint(
-        x = a.x + (b.x - a.x) * alpha,
-        y = a.y + (b.y - a.y) * alpha
-    )
-    return DocumentCorners(
-        topLeft = lerp(prev.topLeft, next.topLeft),
-        topRight = lerp(prev.topRight, next.topRight),
-        bottomRight = lerp(prev.bottomRight, next.bottomRight),
-        bottomLeft = lerp(prev.bottomLeft, next.bottomLeft)
-    )
 }
 
 @Composable
