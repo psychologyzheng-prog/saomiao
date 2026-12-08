@@ -21,6 +21,8 @@ import org.opencv.core.Point
 import java.io.ByteArrayOutputStream
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 class OfficeScannerCoreTest {
@@ -387,5 +389,173 @@ class OfficeScannerCoreTest {
         assertEquals(0.05f, restoredPage.corners.topLeft.x, 1e-5f)
         assertEquals(MarkupType.MOSAIC, restoredPage.markups.first().type)
         assertEquals(2, restoredPage.markups.first().points.size)
+    }
+
+    @Test
+    fun detectQuadFromFeatureMaps_recoversMainPageUnderStapledFoldedCornerAndPhoneShadow() {
+        val w = 240
+        val h = 320
+        val surf = FloatArray(w * h)
+        val lum = FloatArray(w * h)
+        val chroma = FloatArray(w * h)
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val inMainPage = x in 40..200 && y in 48..272
+                // 左上角装订向后翻折出去的连体白纸翼（遮挡主页顶边约 47%、左边约 30%）
+                val inFoldedWing = x in 6..115 && y in 8..115 && (x + y <= 155)
+                // 手机俯拍投在主页下半部的深色中性阴影（亮度骤降但色度仍接近中性）
+                val inPhoneShadow = inMainPage && x in 65..165 && y in 185..272
+
+                val lv = when {
+                    inPhoneShadow -> 108f
+                    inMainPage || inFoldedWing -> 216f
+                    else -> 138f // 暖色木纹桌面亮度
+                }
+                val ch = if (inMainPage || inFoldedWing) 3f else 44f
+                val neutrality = max(0f, 255f - 3.2f * ch)
+                val sv = 0.74f * min(min(255f, lv * 1.95f), neutrality) + 0.26f * lv
+
+                val idx = y * w + x
+                surf[idx] = sv
+                lum[idx] = lv
+                chroma[idx] = ch
+            }
+        }
+
+        val maps = buildSyntheticFeatureMaps(w, h, surf, lum, chroma)
+        assertTrue("Wood desk background must be detected as chromatic", maps.isChromaticBg)
+
+        val detected = DocumentProcessor.detectQuadFromFeatureMaps(maps)
+        assertNotNull("Must lock onto main rectangular page despite folded wing & shadow", detected)
+        val expected = arrayOf(
+            Point(40.0, 48.0),
+            Point(200.0, 48.0),
+            Point(200.0, 272.0),
+            Point(40.0, 272.0)
+        )
+        for (i in 0 until 4) {
+            val err = hypot(detected!![i].x - expected[i].x, detected[i].y - expected[i].y)
+            assertTrue("Corner $i error too large: $err px (got ${detected[i]})", err <= 3.0)
+        }
+    }
+
+    @Test
+    fun detectQuadFromFeatureMaps_handlesWhitePaperOnNeutralLightGreyDesk() {
+        val w = 240
+        val h = 320
+        val surf = FloatArray(w * h)
+        val lum = FloatArray(w * h)
+        val chroma = FloatArray(w * h)
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val inMainPage = x in 44..196 && y in 52..268
+                val lv = if (inMainPage) 228f else 184f
+                val ch = 2f
+                val neutrality = max(0f, 255f - 3.2f * ch)
+                val sv = 0.74f * min(min(255f, lv * 1.95f), neutrality) + 0.26f * lv
+                val idx = y * w + x
+                surf[idx] = sv
+                lum[idx] = lv
+                chroma[idx] = ch
+            }
+        }
+
+        val maps = buildSyntheticFeatureMaps(w, h, surf, lum, chroma)
+        assertFalse("Light-grey desk must be detected as neutral background", maps.isChromaticBg)
+
+        val detected = DocumentProcessor.detectQuadFromFeatureMaps(maps)
+        assertNotNull("Must detect white paper on low-contrast light-grey desk", detected)
+        val expected = arrayOf(
+            Point(44.0, 52.0),
+            Point(196.0, 52.0),
+            Point(196.0, 268.0),
+            Point(44.0, 268.0)
+        )
+        for (i in 0 until 4) {
+            val err = hypot(detected!![i].x - expected[i].x, detected[i].y - expected[i].y)
+            assertTrue("Grey-desk corner $i error too large: $err px", err <= 3.0)
+        }
+    }
+
+    @Test
+    fun reconstructQuadsFromPolygonEdges_extractsTrueRectangleFromNonConvexLShape() {
+        // 主页矩形 (80, 90)..(420, 560) 与左上翻折翼合并成的 8 顶点非凸 L 形轮廓
+        val nonConvexLPoly = arrayOf(
+            Point(10.0, 12.0),
+            Point(180.0, 12.0),
+            Point(210.0, 90.0),
+            Point(420.0, 90.0),
+            Point(420.0, 560.0),
+            Point(80.0, 560.0),
+            Point(80.0, 220.0),
+            Point(10.0, 160.0)
+        )
+
+        for (poly in listOf(nonConvexLPoly, nonConvexLPoly.reversedArray())) {
+            val out = ArrayList<Array<Point>>()
+            DocumentProcessor.reconstructQuadsFromPolygonEdges(poly, 500, 640, out)
+            assertTrue("Must reconstruct candidate quads from non-convex L-polygon", out.isNotEmpty())
+
+            val matched = out
+                .map { DocumentProcessor.orderPoints(it) }
+                .minByOrNull { q ->
+                    hypot(q[0].x - 80.0, q[0].y - 90.0) +
+                        hypot(q[1].x - 420.0, q[1].y - 90.0) +
+                        hypot(q[2].x - 420.0, q[2].y - 560.0) +
+                        hypot(q[3].x - 80.0, q[3].y - 560.0)
+                }
+            assertNotNull(matched)
+            assertEquals(80.0, matched!![0].x, 1e-3)
+            assertEquals(90.0, matched[0].y, 1e-3)
+            assertEquals(420.0, matched[1].x, 1e-3)
+            assertEquals(90.0, matched[1].y, 1e-3)
+            assertEquals(420.0, matched[2].x, 1e-3)
+            assertEquals(560.0, matched[2].y, 1e-3)
+            assertEquals(80.0, matched[3].x, 1e-3)
+            assertEquals(560.0, matched[3].y, 1e-3)
+        }
+    }
+
+    private fun buildSyntheticFeatureMaps(
+        w: Int,
+        h: Int,
+        surf: FloatArray,
+        lum: FloatArray,
+        chroma: FloatArray
+    ): DocumentProcessor.DetectionFeatureMaps {
+        fun sobel3x3(grid: FloatArray): Pair<FloatArray, FloatArray> {
+            val gx = FloatArray(w * h)
+            val gy = FloatArray(w * h)
+            for (y in 1 until (h - 1)) {
+                val up = (y - 1) * w
+                val mid = y * w
+                val dn = (y + 1) * w
+                for (x in 1 until (w - 1)) {
+                    gx[mid + x] = (grid[up + x + 1] + 2f * grid[mid + x + 1] + grid[dn + x + 1]) -
+                        (grid[up + x - 1] + 2f * grid[mid + x - 1] + grid[dn + x - 1])
+                    gy[mid + x] = (grid[dn + x - 1] + 2f * grid[dn + x] + grid[dn + x + 1]) -
+                        (grid[up + x - 1] + 2f * grid[up + x] + grid[up + x + 1])
+                }
+            }
+            return gx to gy
+        }
+
+        val (gx, gy) = sobel3x3(surf)
+        val (lGx, lGy) = sobel3x3(lum)
+        return DocumentProcessor.DetectionFeatureMaps(
+            width = w,
+            height = h,
+            unitScale = max(w, h).toDouble() / 320.0,
+            isChromaticBg = DocumentProcessor.detectChromaticBackground(chroma, w, h),
+            surf = surf,
+            lum = lum,
+            chroma = chroma,
+            gx = gx,
+            gy = gy,
+            lGx = lGx,
+            lGy = lGy
+        )
     }
 }

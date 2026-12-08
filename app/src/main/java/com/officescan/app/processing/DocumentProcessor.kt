@@ -9,7 +9,6 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
@@ -21,21 +20,23 @@ import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 纯离线文档处理引擎（基于 OpenCV）：
- * 1. 中心 ROI 抗干扰分割 + 高速多通道边缘 + 四边 Sobel 梯度 Huber 直线拟合精修（快、准、稳）
- * 2. 透视变换拉直裁切
- * 3. 商业级强力去阴影（形态学闭运算 + 保边中值滤波）与 4 档办公强化
+ * 1. 阴影不变色度中性特征图 + 形态学抹字 + 有向纸边直线对交点重构 + 非凸轮廓主导边恢复（专治装订翻折页、手部遮挡、手机投影干扰）
+ * 2. 单向内法线梯度峰值 + IRLS Huber 抗噪直线拟合精修
+ * 3. 3D 透视比例拉直裁切 + 正文行自动摆正 + 商业级强力去阴影与 4 档办公强化
  */
 object DocumentProcessor {
 
-    private const val DETECTION_MAX_EDGE = 640.0
+    private const val DETECTION_MAX_EDGE = 560.0
     private const val FAST_DETECTION_MAX_EDGE = 320.0
     private const val WARP_MAX_EDGE = 3200.0
 
@@ -56,9 +57,36 @@ object DocumentProcessor {
         val y0: Double
     )
 
+    private data class DirectedBoundaryLine(
+        val nx: Double,
+        val ny: Double,
+        val tx: Double,
+        val ty: Double,
+        val x0: Double,
+        val y0: Double,
+        val span: Double,
+        val score: Double
+    ) {
+        fun toLine2D(): Line2D = Line2D(tx, ty, x0, y0)
+    }
+
     private data class FittedEdge(
         val line: Line2D,
         val hitRatio: Double
+    )
+
+    internal class DetectionFeatureMaps(
+        val width: Int,
+        val height: Int,
+        val unitScale: Double,
+        val isChromaticBg: Boolean,
+        val surf: FloatArray,
+        val lum: FloatArray,
+        val chroma: FloatArray,
+        val gx: FloatArray,
+        val gy: FloatArray,
+        val lGx: FloatArray,
+        val lGy: FloatArray
     )
 
     /**
@@ -75,12 +103,19 @@ object DocumentProcessor {
         val rgba = Mat()
         val resized = Mat()
         val bgr = Mat()
-        val smoothBgr = Mat()
-        val hsv = Mat()
-        val lab = Mat()
-        val hsvChannels = ArrayList<Mat>(3)
-        val labChannels = ArrayList<Mat>(3)
-        val paperScore = Mat()
+        val lMat = Mat()
+        val aMat = Mat()
+        val bMat = Mat()
+        val lClosed = Mat()
+        val lTemp = Mat()
+        val aSmooth = Mat()
+        val bSmooth = Mat()
+        val surfMat = Mat()
+        val gxMat = Mat()
+        val gyMat = Mat()
+        val lGxMat = Mat()
+        val lGyMat = Mat()
+        var textCloseKernel: Mat? = null
 
         try {
             Utils.bitmapToMat(source, rgba)
@@ -91,8 +126,8 @@ object DocumentProcessor {
                     rgba,
                     resized,
                     Size(
-                        (rgba.cols() * scale).roundToInt().toDouble(),
-                        (rgba.rows() * scale).roundToInt().toDouble()
+                        (rgba.cols() * scale).roundToInt().coerceAtLeast(32).toDouble(),
+                        (rgba.rows() * scale).roundToInt().coerceAtLeast(32).toDouble()
                     ),
                     0.0,
                     0.0,
@@ -103,97 +138,442 @@ object DocumentProcessor {
             }
 
             Imgproc.cvtColor(resized, bgr, Imgproc.COLOR_RGBA2BGR)
-            // 极速模式使用更轻的中值滤波，既抹平文字与木纹又保证 <15ms 延迟
-            val blurKernel = if (fastMode) 5 else 7
-            Imgproc.medianBlur(bgr, smoothBgr, blurKernel)
+            val imgW = bgr.cols()
+            val imgH = bgr.rows()
+            val pixelCount = imgW * imgH
+            val unitScale = max(imgW, imgH).toDouble() / 320.0
 
-            Imgproc.cvtColor(smoothBgr, hsv, Imgproc.COLOR_BGR2HSV)
-            Imgproc.cvtColor(smoothBgr, lab, Imgproc.COLOR_BGR2Lab)
-            Core.split(hsv, hsvChannels)
-            Core.split(lab, labChannels)
+            // 1. 一次性批量构建光照归一化拮抗色度通道与亮度通道，消除手机/手部投在白纸上的阴影干扰
+            val bgrBytes = ByteArray(pixelCount * 3)
+            bgr.get(0, 0, bgrBytes)
+            val lBytes = ByteArray(pixelCount)
+            val aBytes = ByteArray(pixelCount)
+            val bBytes = ByteArray(pixelCount)
 
-            val sChannel = hsvChannels[1]
-            val lChannel = labChannels[0]
-            val aChannel = labChannels[1]
-            val bChannel = labChannels[2]
+            var bgrIdx = 0
+            for (i in 0 until pixelCount) {
+                val b = bgrBytes[bgrIdx].toInt() and 0xFF
+                val g = bgrBytes[bgrIdx + 1].toInt() and 0xFF
+                val r = bgrBytes[bgrIdx + 2].toInt() and 0xFF
+                bgrIdx += 3
 
-            // 白纸显著性图：对浅木桌、彩桌、灰桌都提供清晰对比
-            Core.addWeighted(lChannel, 1.0, sChannel, -2.0, 0.0, paperScore)
-
-            val imgW = resized.cols()
-            val imgH = resized.rows()
-            val candidates = ArrayList<QuadCandidate>()
-
-            // 策略 1（核心升级）：中心 74% ROI 计算 Otsu 阈值再应用全图
-            // 彻底解决画面底边/顶边出现黑桌缝或深色杂物把全局 Otsu 带偏的问题
-            collectFromCenterRoiOtsu(paperScore, invert = false, paperScore, lChannel, imgW, imgH, fastMode, candidates)
-            collectFromCenterRoiOtsu(lChannel, invert = false, paperScore, lChannel, imgW, imgH, fastMode, candidates)
-            collectFromCenterRoiOtsu(sChannel, invert = true, paperScore, lChannel, imgW, imgH, fastMode, candidates)
-
-            // 策略 1B（专治装订页翻折连体）：用折缝暗影强边缘把白纸前景掩码切开，分离翻起页与当前主页面
-            collectFromEdgeSlicedPaperMask(paperScore, lChannel, imgW, imgH, fastMode, candidates)
-
-            // 策略 2：实时与拍照模式均运行高速多通道 Canny 边缘（对灰桌/白桌/阴影不均场景极准）
-            val edgeChannels = if (fastMode) listOf(lChannel, bChannel) else listOf(lChannel, aChannel, bChannel)
-            collectFromMultiChannelCanny(edgeChannels, paperScore, lChannel, imgW, imgH, fastMode, candidates)
-
-            // 策略 3：正式拍照额外补充 LAB 中性色度分割兜底
-            if (!fastMode) {
-                val diffA = Mat()
-                val diffB = Mat()
-                val chroma = Mat()
-                try {
-                    Core.absdiff(aChannel, Scalar(128.0), diffA)
-                    Core.absdiff(bChannel, Scalar(128.0), diffB)
-                    Core.add(diffA, diffB, chroma)
-                    collectFromCenterRoiOtsu(chroma, invert = true, paperScore, lChannel, imgW, imgH, false, candidates)
-                } finally {
-                    diffA.release()
-                    diffB.release()
-                    chroma.release()
-                }
+                val lv = (77 * r + 150 * g + 29 * b) shr 8
+                val denom = max(45, lv)
+                val ca = (128 + (95 * (r - g)) / denom).coerceIn(0, 255)
+                val cb = (128 + (95 * (((r + g) shr 1) - b)) / denom).coerceIn(0, 255)
+                lBytes[i] = lv.toByte()
+                aBytes[i] = ca.toByte()
+                bBytes[i] = cb.toByte()
             }
 
-            val best = candidates.maxByOrNull { it.score } ?: return null
+            lMat.create(imgH, imgW, CvType.CV_8U)
+            lMat.put(0, 0, lBytes)
+            aMat.create(imgH, imgW, CvType.CV_8U)
+            aMat.put(0, 0, aBytes)
+            bMat.create(imgH, imgW, CvType.CV_8U)
+            bMat.put(0, 0, bBytes)
 
-            // 核心精修：用 Sobel 梯度峰值 + Huber 直线拟合，把四条边精准吸附到纸张真实物理直边
-            val refined = refineQuadWithEdgeLines(best.points, lChannel, bChannel, imgW, imgH, fastMode)
-            val finalPts = if (refined != null && isValidRefinedQuad(refined, best.points, imgW, imgH)) {
-                refined
-            } else {
-                best.points
+            // 2. 形态学闭运算彻底抹除纸面内部印刷文字行与表格横线，同时严丝合缝保留纸张外边界阶跃
+            val closeDim = ((9.0 * unitScale).roundToInt() or 1).coerceAtLeast(7).toDouble()
+            val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(closeDim, closeDim))
+            textCloseKernel = closeK
+            Imgproc.morphologyEx(lMat, lTemp, Imgproc.MORPH_CLOSE, closeK)
+            Imgproc.GaussianBlur(lTemp, lClosed, Size(3.0, 3.0), 1.0)
+
+            val medianK = if (fastMode) 5 else 7
+            Imgproc.medianBlur(aMat, aSmooth, medianK)
+            Imgproc.GaussianBlur(aSmooth, aSmooth, Size(3.0, 3.0), 1.0)
+            Imgproc.medianBlur(bMat, bSmooth, medianK)
+            Imgproc.GaussianBlur(bSmooth, bSmooth, Size(3.0, 3.0), 1.0)
+
+            val lcBytes = ByteArray(pixelCount)
+            val acBytes = ByteArray(pixelCount)
+            val bcBytes = ByteArray(pixelCount)
+            lClosed.get(0, 0, lcBytes)
+            aSmooth.get(0, 0, acBytes)
+            bSmooth.get(0, 0, bcBytes)
+
+            val surfArr = FloatArray(pixelCount)
+            val lumArr = FloatArray(pixelCount)
+            val chromaArr = FloatArray(pixelCount)
+            val surfBytes = ByteArray(pixelCount)
+
+            for (i in 0 until pixelCount) {
+                val lv = (lcBytes[i].toInt() and 0xFF).toFloat()
+                val ac = (acBytes[i].toInt() and 0xFF).toFloat()
+                val bc = (bcBytes[i].toInt() and 0xFF).toFloat()
+                val ch = abs(ac - 128f) + abs(bc - 128f)
+                val neutrality = (255f - 3.2f * ch).coerceAtLeast(0f)
+                val brightGate = (lv * 1.95f).coerceAtMost(255f)
+                val sv = 0.74f * min(brightGate, neutrality) + 0.26f * lv
+                surfArr[i] = sv
+                lumArr[i] = lv
+                chromaArr[i] = ch
+                surfBytes[i] = sv.roundToInt().coerceIn(0, 255).toByte()
             }
+
+            surfMat.create(imgH, imgW, CvType.CV_8U)
+            surfMat.put(0, 0, surfBytes)
+
+            // 3. 计算阴影不变纸面场与亮度场的双组有向 Sobel 梯度
+            Imgproc.Sobel(surfMat, gxMat, CvType.CV_32F, 1, 0, 3)
+            Imgproc.Sobel(surfMat, gyMat, CvType.CV_32F, 0, 1, 3)
+            Imgproc.Sobel(lClosed, lGxMat, CvType.CV_32F, 1, 0, 3)
+            Imgproc.Sobel(lClosed, lGyMat, CvType.CV_32F, 0, 1, 3)
+
+            val gxArr = FloatArray(pixelCount)
+            val gyArr = FloatArray(pixelCount)
+            val lGxArr = FloatArray(pixelCount)
+            val lGyArr = FloatArray(pixelCount)
+            gxMat.get(0, 0, gxArr)
+            gyMat.get(0, 0, gyArr)
+            lGxMat.get(0, 0, lGxArr)
+            lGyMat.get(0, 0, lGyArr)
+
+            val isChromaticBg = detectChromaticBackground(chromaArr, imgW, imgH)
+            val maps = DetectionFeatureMaps(
+                width = imgW,
+                height = imgH,
+                unitScale = unitScale,
+                isChromaticBg = isChromaticBg,
+                surf = surfArr,
+                lum = lumArr,
+                chroma = chromaArr,
+                gx = gxArr,
+                gy = gyArr,
+                lGx = lGxArr,
+                lGy = lGyArr
+            )
+
+            // 4. 轮廓辅助候选池（包含非凸轮廓主导直边重构、中心 ROI Otsu 与多通道 Canny）
+            val contourQuads = ArrayList<Array<Point>>(16)
+            collectContourQuadsFromCenterRoiOtsu(surfMat, invert = false, imgW, imgH, fastMode, contourQuads)
+            collectContourQuadsFromCenterRoiOtsu(lClosed, invert = false, imgW, imgH, fastMode, contourQuads)
+            collectContourQuadsFromEdgeSlicedMask(surfMat, lClosed, imgW, imgH, fastMode, contourQuads)
+            collectContourQuadsFromMultiChannelCanny(listOf(surfMat, lClosed, bSmooth), imgW, imgH, fastMode, contourQuads)
+
+            val finalPts = detectQuadFromFeatureMaps(maps, contourQuads) ?: return null
 
             val rawCorners = toNormalizedCorners(finalPts, imgW.toFloat(), imgH.toFloat())
-            // 正式裁切向内微收 0.6%（约 1mm），优先切净纸张外沿漏出的桌面细边
-            return if (fastMode) rawCorners else insetCornersSlightly(rawCorners, 0.006f)
+            // 正式裁切向内微收 0.5%（约 1mm），切净纸张外沿漏出的桌面细边
+            return if (fastMode) rawCorners else insetCornersSlightly(rawCorners, 0.005f)
         } catch (_: Throwable) {
             return null
         } finally {
+            textCloseKernel?.release()
             rgba.release()
             resized.release()
             bgr.release()
-            smoothBgr.release()
-            hsv.release()
-            lab.release()
-            hsvChannels.forEach { it.release() }
-            labChannels.forEach { it.release() }
-            paperScore.release()
+            lMat.release()
+            aMat.release()
+            bMat.release()
+            lTemp.release()
+            lClosed.release()
+            aSmooth.release()
+            bSmooth.release()
+            surfMat.release()
+            gxMat.release()
+            gyMat.release()
+            lGxMat.release()
+            lGyMat.release()
         }
     }
 
+    internal fun detectChromaticBackground(chroma: FloatArray, imgW: Int, imgH: Int): Boolean {
+        val bxBand = (imgW * 0.08).roundToInt().coerceAtLeast(4)
+        val byBand = (imgH * 0.08).roundToInt().coerceAtLeast(4)
+        val samples = ArrayList<Float>(256)
+        var y = 0
+        while (y < imgH) {
+            val rowOff = y * imgW
+            val inYBorder = y < byBand || y >= imgH - byBand
+            var x = 0
+            while (x < imgW) {
+                if (inYBorder || x < bxBand || x >= imgW - bxBand) {
+                    samples.add(chroma[rowOff + x])
+                }
+                x += 3
+            }
+            y += 3
+        }
+        if (samples.isEmpty()) return false
+        samples.sort()
+        val p70 = samples[(samples.size * 0.70).toInt().coerceIn(0, samples.size - 1)]
+        return p70 >= 14f
+    }
+
     /**
-     * 先在画面中心 74% 区域求 Otsu 阈值（避开边角黑桌缝、水杯、书本干扰），再对整图二值化。
+     * 纯算法核心（零 JNI 依赖，可直接在 JVM 单元测试中针对装订折页、遮挡与阴影场景做端到端回归测试）：
+     * 1. 从有向梯度场提取纸张外边界直线簇，配对正交对向直线求交还原完整矩形（无惧翻折白页连体遮挡）；
+     * 2. 与轮廓候选池统一按「阴影不变边缘支持度 + 内部纯度 + 外部纸面延续惩罚 + 3D 透视矩形度」评分；
+     * 3. 用单向内法线梯度峰值 + IRLS Huber 拟合精修四条物理直边。
      */
-    private fun collectFromCenterRoiOtsu(
+    internal fun detectQuadFromFeatureMaps(
+        maps: DetectionFeatureMaps,
+        extraCandidates: List<Array<Point>> = emptyList()
+    ): Array<Point>? {
+        val candidates = ArrayList<QuadCandidate>(32)
+
+        // 主引擎：有向边界直线对交点重构（解决装订翻折页、缺角、拇指按边、局部投影的核心引擎）
+        val directedLines = detectDirectedBoundaryLines(maps)
+        collectQuadsFromDirectedLines(directedLines, maps, candidates)
+
+        // 辅引擎：来自非凸轮廓主导边重构与多通道分割的候选四边形
+        for (rawQuad in extraCandidates) {
+            if (rawQuad.size != 4) continue
+            val ordered = orderPoints(rawQuad)
+            val score = evaluateCandidate(ordered, maps, relaxed = false)
+            if (score > 0.0) {
+                candidates.add(QuadCandidate(ordered, score))
+            }
+        }
+
+        // 白桌浅色名片/低对比票据柔化兜底
+        if (candidates.isEmpty() && !maps.isChromaticBg && extraCandidates.isNotEmpty()) {
+            for (rawQuad in extraCandidates) {
+                if (rawQuad.size != 4) continue
+                val ordered = orderPoints(rawQuad)
+                val score = evaluateCandidate(ordered, maps, relaxed = true)
+                if (score > 0.0) {
+                    candidates.add(QuadCandidate(ordered, score))
+                }
+            }
+        }
+
+        val best = candidates.maxByOrNull { it.score } ?: return null
+        val refined = refineQuadDirectionalHuber(best.points, maps)
+        return if (refined != null && isValidRefinedQuad(refined, best.points, maps.width, maps.height)) {
+            orderPoints(refined)
+        } else {
+            best.points
+        }
+    }
+
+    private fun detectDirectedBoundaryLines(maps: DetectionFeatureMaps): List<DirectedBoundaryLine> {
+        val w = maps.width
+        val h = maps.height
+        val scale = maps.unitScale
+        val isChrom = maps.isChromaticBg
+
+        val marginX = (w * 0.02).roundToInt().coerceAtLeast(3)
+        val marginY = (h * 0.02).roundToInt().coerceAtLeast(3)
+        val angleBins = 180
+        val rhoStep = max(2.2, max(w, h) * 0.010)
+        val maxRho = hypot(w.toDouble(), h.toDouble())
+        val rhoStride = ((2.0 * maxRho) / rhoStep).toInt() + 8
+
+        val minGradMag = (if (isChrom) 50.0 else 34.0) / scale.pow(0.30)
+        val minStep = if (isChrom) 13.0 else 8.5
+        val stepDist = 4.5 * scale
+        val farDist = 9.0 * scale
+
+        class VotePoint(val x: Float, val y: Float, val nx: Float, val ny: Float, val weight: Float)
+
+        val binWeights = HashMap<Int, Double>(512)
+        val binPoints = HashMap<Int, ArrayList<VotePoint>>(512)
+
+        val surf = maps.surf
+        val lum = maps.lum
+        val chroma = maps.chroma
+        val gx = maps.gx
+        val gy = maps.gy
+        val lGx = maps.lGx
+        val lGy = maps.lGy
+
+        for (y in marginY until (h - marginY)) {
+            val rowOff = y * w
+            for (x in marginX until (w - marginX)) {
+                val idx = rowOff + x
+                val vx = if (isChrom) gx[idx].toDouble() else (0.5 * gx[idx] + 0.8 * lGx[idx])
+                val vy = if (isChrom) gy[idx].toDouble() else (0.5 * gy[idx] + 0.8 * lGy[idx])
+                val mag = hypot(vx, vy)
+                if (mag < minGradMag) continue
+
+                val nx = vx / mag
+                val ny = vy / mag
+
+                val ix = (x + nx * stepDist).roundToInt()
+                val iy = (y + ny * stepDist).roundToInt()
+                val ox = (x - nx * stepDist).roundToInt()
+                val oy = (y - ny * stepDist).roundToInt()
+                if (ix !in 0 until w || iy !in 0 until h || ox !in 0 until w || oy !in 0 until h) continue
+
+                val inIdx = iy * w + ix
+                val outIdx = oy * w + ox
+                var outS = surf[outIdx].toDouble()
+                var outL = lum[outIdx].toDouble()
+
+                val ox2 = (x - nx * farDist).roundToInt()
+                val oy2 = (y - ny * farDist).roundToInt()
+                val hasFar = ox2 in 0 until w && oy2 in 0 until h
+                val farIdx = if (hasFar) oy2 * w + ox2 else -1
+                if (hasFar) {
+                    outS = min(outS, 0.5 * (outS + surf[farIdx]))
+                    outL = min(outL, 0.5 * (outL + lum[farIdx]))
+                }
+
+                val stepS = surf[inIdx] - outS
+                val stepL = lum[inIdx] - outL
+                val bothNeutralPaper = isChrom && chroma[inIdx] < 13f && chroma[outIdx] < 13f && surf[outIdx] > 175f
+                val step = if (bothNeutralPaper) {
+                    stepS
+                } else {
+                    max(stepS, stepL * (if (isChrom) 0.75 else 1.0))
+                }
+                if (step < minStep) continue
+
+                val farPaper = isChrom && hasFar && surf[farIdx] > 180f && surf[inIdx] > 180f
+                val weight = step * (if (farPaper) 0.12 else 1.0)
+                if (weight < minStep) continue
+
+                val phi = atan2(ny, nx)
+                val aBin = ((((phi + Math.PI) / (2.0 * Math.PI)) * angleBins).toInt() % angleBins + angleBins) % angleBins
+                val rBin = ((x * nx + y * ny + maxRho) / rhoStep).toInt()
+                val key = aBin * rhoStride + rBin
+
+                binWeights[key] = (binWeights[key] ?: 0.0) + weight
+                binPoints.getOrPut(key) { ArrayList(24) }.add(
+                    VotePoint(x.toFloat(), y.toFloat(), nx.toFloat(), ny.toFloat(), weight.toFloat())
+                )
+            }
+        }
+
+        if (binWeights.isEmpty()) return emptyList()
+
+        val sortedKeys = binWeights.entries.sortedByDescending { it.value }.map { it.key }
+        val usedKeys = HashSet<Int>(sortedKeys.size)
+        val mergedLines = ArrayList<DirectedBoundaryLine>(18)
+        val minPts = max(14, (min(w, h) * 0.10).roundToInt())
+        val minSpan = min(w, h) * 0.15
+
+        for (seedKey in sortedKeys) {
+            if (!usedKeys.add(seedKey)) continue
+            val ab0 = seedKey / rhoStride
+            val rb0 = seedKey % rhoStride
+
+            val cluster = ArrayList<VotePoint>(128)
+            binPoints[seedKey]?.let { cluster.addAll(it) }
+
+            for (da in -2..2) {
+                val ab = ((ab0 + da) % angleBins + angleBins) % angleBins
+                for (dr in -2..2) {
+                    val rb = rb0 + dr
+                    if (rb < 0 || rb >= rhoStride) continue
+                    val nk = ab * rhoStride + rb
+                    if (nk != seedKey && binPoints.containsKey(nk) && usedKeys.add(nk)) {
+                        binPoints[nk]?.let { cluster.addAll(it) }
+                    }
+                }
+            }
+
+            if (cluster.size < minPts) continue
+
+            var wSum = 0.0
+            var nxSum = 0.0
+            var nySum = 0.0
+            var x0Sum = 0.0
+            var y0Sum = 0.0
+            for (pt in cluster) {
+                val wt = pt.weight.toDouble()
+                wSum += wt
+                nxSum += pt.nx * wt
+                nySum += pt.ny * wt
+                x0Sum += pt.x * wt
+                y0Sum += pt.y * wt
+            }
+            if (wSum <= 1e-4) continue
+            val nLen = hypot(nxSum, nySum)
+            if (nLen <= 1e-4) continue
+
+            val nxAvg = nxSum / nLen
+            val nyAvg = nySum / nLen
+            val x0 = x0Sum / wSum
+            val y0 = y0Sum / wSum
+            val tx = -nyAvg
+            val ty = nxAvg
+
+            var tMin = Double.POSITIVE_INFINITY
+            var tMax = Double.NEGATIVE_INFINITY
+            for (pt in cluster) {
+                val t = pt.x * tx + pt.y * ty
+                if (t < tMin) tMin = t
+                if (t > tMax) tMax = t
+            }
+            val span = tMax - tMin
+            if (span < minSpan) continue
+
+            mergedLines.add(
+                DirectedBoundaryLine(
+                    nx = nxAvg,
+                    ny = nyAvg,
+                    tx = tx,
+                    ty = ty,
+                    x0 = x0,
+                    y0 = y0,
+                    span = span,
+                    score = wSum
+                )
+            )
+            if (mergedLines.size >= 18) break
+        }
+
+        return mergedLines
+    }
+
+    private fun collectQuadsFromDirectedLines(
+        lines: List<DirectedBoundaryLine>,
+        maps: DetectionFeatureMaps,
+        out: MutableList<QuadCandidate>
+    ) {
+        if (lines.size < 4) return
+        val minSep = min(maps.width, maps.height) * 0.18
+        val oppositePairs = ArrayList<Pair<DirectedBoundaryLine, DirectedBoundaryLine>>(24)
+
+        for (i in 0 until lines.size) {
+            val l1 = lines[i]
+            for (j in i + 1 until lines.size) {
+                val l2 = lines[j]
+                val dot = l1.nx * l2.nx + l1.ny * l2.ny
+                if (dot > -0.88) continue
+                val d12 = (l2.x0 - l1.x0) * l1.nx + (l2.y0 - l1.y0) * l1.ny
+                val d21 = (l1.x0 - l2.x0) * l2.nx + (l1.y0 - l2.y0) * l2.ny
+                if (d12 < minSep || d21 < minSep) continue
+                oppositePairs.add(l1 to l2)
+            }
+        }
+
+        for (i in 0 until oppositePairs.size) {
+            val (a1, a2) = oppositePairs[i]
+            val lineA1 = a1.toLine2D()
+            val lineA2 = a2.toLine2D()
+            for (j in i + 1 until oppositePairs.size) {
+                val (b1, b2) = oppositePairs[j]
+                val ortho = abs(a1.nx * b1.nx + a1.ny * b1.ny)
+                if (ortho > 0.48) continue
+                val lineB1 = b1.toLine2D()
+                val lineB2 = b2.toLine2D()
+
+                val c0 = intersectLines(lineA1, lineB1) ?: continue
+                val c1 = intersectLines(lineB1, lineA2) ?: continue
+                val c2 = intersectLines(lineA2, lineB2) ?: continue
+                val c3 = intersectLines(lineB2, lineA1) ?: continue
+
+                val ordered = orderPoints(arrayOf(c0, c1, c2, c3))
+                val score = evaluateCandidate(ordered, maps, relaxed = false)
+                if (score > 0.0) {
+                    out.add(QuadCandidate(ordered, score))
+                }
+            }
+        }
+    }
+
+    private fun collectContourQuadsFromCenterRoiOtsu(
         sourceChannel: Mat,
         invert: Boolean,
-        paperScore: Mat,
-        lChannel: Mat,
         imgW: Int,
         imgH: Int,
         fastMode: Boolean,
-        out: MutableList<QuadCandidate>
+        out: MutableList<Array<Point>>
     ) {
         val marginX = (imgW * 0.13).roundToInt().coerceAtLeast(1)
         val marginY = (imgH * 0.13).roundToInt().coerceAtLeast(1)
@@ -220,7 +600,7 @@ object DocumentProcessor {
             Imgproc.threshold(sourceChannel, mask, otsuThresh, 255.0, mode)
             Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, closeKernel)
             Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, openKernel)
-            extractCandidatesFromContours(mask, paperScore, lChannel, imgW, imgH, out)
+            extractRawQuadsFromContours(mask, imgW, imgH, out)
         } finally {
             roi.release()
             roiTmp.release()
@@ -230,26 +610,22 @@ object DocumentProcessor {
         }
     }
 
-    /**
-     * 装订页分离策略：在白纸 Otsu 前景掩码中扣掉强折缝边缘，使翻折起来的上一页与当前主页面分离成独立轮廓。
-     */
-    private fun collectFromEdgeSlicedPaperMask(
-        paperScore: Mat,
+    private fun collectContourQuadsFromEdgeSlicedMask(
+        surfMat: Mat,
         lChannel: Mat,
         imgW: Int,
         imgH: Int,
         fastMode: Boolean,
-        out: MutableList<QuadCandidate>
+        out: MutableList<Array<Point>>
     ) {
         val marginX = (imgW * 0.13).roundToInt().coerceAtLeast(1)
         val marginY = (imgH * 0.13).roundToInt().coerceAtLeast(1)
         val roiW = (imgW - marginX * 2).coerceAtLeast(16)
         val roiH = (imgH - marginY * 2).coerceAtLeast(16)
 
-        val roi = Mat(paperScore, Rect(marginX, marginY, roiW, roiH))
+        val roi = Mat(surfMat, Rect(marginX, marginY, roiW, roiH))
         val roiTmp = Mat()
         val paperMask = Mat()
-        val blurredL = Mat()
         val creaseEdges = Mat()
         val invEdges = Mat()
         val sliced = Mat()
@@ -267,21 +643,17 @@ object DocumentProcessor {
                 255.0,
                 Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU
             )
-            Imgproc.threshold(paperScore, paperMask, thresh, 255.0, Imgproc.THRESH_BINARY)
-
-            Imgproc.GaussianBlur(lChannel, blurredL, Size(3.0, 3.0), 0.0)
-            Imgproc.Canny(blurredL, creaseEdges, 28.0, 88.0)
+            Imgproc.threshold(surfMat, paperMask, thresh, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.Canny(lChannel, creaseEdges, 26.0, 82.0)
             Imgproc.dilate(creaseEdges, creaseEdges, edgeKernel)
             Core.bitwise_not(creaseEdges, invEdges)
-
             Core.bitwise_and(paperMask, invEdges, sliced)
             Imgproc.morphologyEx(sliced, sliced, Imgproc.MORPH_OPEN, openKernel)
-            extractCandidatesFromContours(sliced, paperScore, lChannel, imgW, imgH, out)
+            extractRawQuadsFromContours(sliced, imgW, imgH, out)
         } finally {
             roi.release()
             roiTmp.release()
             paperMask.release()
-            blurredL.release()
             creaseEdges.release()
             invEdges.release()
             sliced.release()
@@ -290,17 +662,14 @@ object DocumentProcessor {
         }
     }
 
-    private fun collectFromMultiChannelCanny(
+    private fun collectContourQuadsFromMultiChannelCanny(
         channels: List<Mat>,
-        paperScore: Mat,
-        lChannel: Mat,
         imgW: Int,
         imgH: Int,
         fastMode: Boolean,
-        out: MutableList<QuadCandidate>
+        out: MutableList<Array<Point>>
     ) {
         val combined = Mat.zeros(imgH, imgW, CvType.CV_8U)
-        val blurred = Mat()
         val edged = Mat()
         val dilateSize = if (fastMode) 3.0 else 5.0
         val closeSize = if (fastMode) 7.0 else 9.0
@@ -308,160 +677,586 @@ object DocumentProcessor {
         val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(closeSize, closeSize))
         try {
             for (ch in channels) {
-                Imgproc.GaussianBlur(ch, blurred, Size(3.0, 3.0), 0.0)
-                Imgproc.Canny(blurred, edged, 22.0, 72.0)
+                Imgproc.Canny(ch, edged, 20.0, 68.0)
                 Core.bitwise_or(combined, edged, combined)
             }
             Imgproc.dilate(combined, combined, dilateKernel)
             Imgproc.morphologyEx(combined, combined, Imgproc.MORPH_CLOSE, closeKernel)
-            extractCandidatesFromContours(combined, paperScore, lChannel, imgW, imgH, out)
+            extractRawQuadsFromContours(combined, imgW, imgH, out)
         } finally {
             combined.release()
-            blurred.release()
             edged.release()
             dilateKernel.release()
             closeKernel.release()
         }
     }
 
-    /**
-     * 核心精修：沿初始四边形的 4 条边做垂直梯度峰值采样，
-     * 用抗噪的 Huber 直线拟合四条真实纸边，再求四条直线交点得到精准笔直的四个角。
-     */
-    private fun refineQuadWithEdgeLines(
-        initial: Array<Point>,
-        lChannel: Mat,
-        bChannel: Mat,
+    private fun extractRawQuadsFromContours(
+        binaryOrEdge: Mat,
         imgW: Int,
         imgH: Int,
-        fastMode: Boolean
-    ): Array<Point>? {
-        val gxL = Mat()
-        val gyL = Mat()
-        val magL = Mat()
-        val gxB = Mat()
-        val gyB = Mat()
-        val magB = Mat()
-        val gradMag = Mat()
-
+        out: MutableList<Array<Point>>
+    ) {
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        val imageArea = imgW.toDouble() * imgH.toDouble()
         try {
-            Imgproc.Sobel(lChannel, gxL, CvType.CV_32F, 1, 0, 3)
-            Imgproc.Sobel(lChannel, gyL, CvType.CV_32F, 0, 1, 3)
-            Core.magnitude(gxL, gyL, magL)
-
-            Imgproc.Sobel(bChannel, gxB, CvType.CV_32F, 1, 0, 3)
-            Imgproc.Sobel(bChannel, gyB, CvType.CV_32F, 0, 1, 3)
-            Core.magnitude(gxB, gyB, magB)
-
-            // 融合亮度梯度与色相梯度：灰桌靠亮度梯度、浅木桌靠色相梯度，都能精准锁定物理纸边
-            Core.addWeighted(magL, 1.0, magB, 1.2, 0.0, gradMag)
-
-            val searchHalfPx = if (fastMode) 12 else 18
-            val sampleCount = if (fastMode) 18 else 26
-            val fittedEdges = ArrayList<FittedEdge>(4)
-
-            for (edgeIdx in 0 until 4) {
-                val pStart = initial[edgeIdx]
-                val pEnd = initial[(edgeIdx + 1) % 4]
-                val edge = fitSingleEdgeLine(pStart, pEnd, gradMag, imgW, imgH, searchHalfPx, sampleCount)
-                    ?: return null
-                fittedEdges.add(edge)
+            Imgproc.findContours(
+                binaryOrEdge,
+                contours,
+                hierarchy,
+                Imgproc.RETR_EXTERNAL,
+                Imgproc.CHAIN_APPROX_SIMPLE
+            )
+            val topContours = contours.sortedByDescending { Imgproc.contourArea(it) }.take(6)
+            for (contour in topContours) {
+                val area = Imgproc.contourArea(contour)
+                if (area < imageArea * 0.08 || area > imageArea * 0.95) continue
+                out.addAll(fitQuadsFromContour(contour, area, imgW, imgH))
             }
-
-            // 依次求相邻两条拟合直线的交点：
-            // Top(0) ∩ Left(3) = TL, Top(0) ∩ Right(1) = TR, Right(1) ∩ Bottom(2) = BR, Bottom(2) ∩ Left(3) = BL
-            val tl = intersectLines(fittedEdges[3].line, fittedEdges[0].line) ?: return null
-            val tr = intersectLines(fittedEdges[0].line, fittedEdges[1].line) ?: return null
-            val br = intersectLines(fittedEdges[1].line, fittedEdges[2].line) ?: return null
-            val bl = intersectLines(fittedEdges[2].line, fittedEdges[3].line) ?: return null
-
-            val quad = arrayOf(tl, tr, br, bl)
-            val hitRatios = DoubleArray(4) { i -> fittedEdges[i].hitRatio }
-            // 三点定第四点：若 3 个角清晰规整，仅 1 个角被翻折页/手指破坏，则由其余 3 点自动推算精修第 4 点
-            return repairOccludedCornerFromThreeGood(quad, hitRatios, imgW, imgH)
-        } catch (_: Throwable) {
-            return null
         } finally {
-            gxL.release()
-            gyL.release()
-            magL.release()
-            gxB.release()
-            gyB.release()
-            magB.release()
-            gradMag.release()
+            contours.forEach { it.release() }
+            hierarchy.release()
         }
     }
 
-    private fun fitSingleEdgeLine(
-        p1: Point,
-        p2: Point,
-        gradMag: Mat,
+    /**
+     * 同时支持：
+     * 1) 非凸连体多边形（如装订翻折页与主页合并成的 L 形多边形）主导直边提取与交点重构；
+     * 2) 缺一角 5 边形直线延拓补全；
+     * 3) 标准 4 顶点凸包逼近与最小外接矩形兜底。
+     */
+    private fun fitQuadsFromContour(
+        contour: MatOfPoint,
+        contourArea: Double,
+        imgW: Int,
+        imgH: Int
+    ): List<Array<Point>> {
+        val results = ArrayList<Array<Point>>(6)
+        val srcPts = contour.toArray()
+        if (srcPts.size < 4) return results
+
+        // A) 非凸原始轮廓主导直边交点重构（保留凹折点，不被 convexHull 橡皮筋包裹翻折页）
+        val raw2f = MatOfPoint2f(*srcPts)
+        val nonConvexApprox = MatOfPoint2f()
+        try {
+            val rawPeri = Imgproc.arcLength(raw2f, true)
+            for (ncEps in listOf(0.012, 0.020)) {
+                Imgproc.approxPolyDP(raw2f, nonConvexApprox, ncEps * rawPeri, true)
+                val poly = nonConvexApprox.toArray()
+                if (poly.size in 5..12) {
+                    reconstructQuadsFromPolygonEdges(poly, imgW, imgH, results)
+                }
+            }
+        } finally {
+            raw2f.release()
+            nonConvexApprox.release()
+        }
+
+        // B) 凸包 4 边形逼近与 5 边形缺角补全
+        val hullIndices = MatOfInt()
+        try {
+            Imgproc.convexHull(contour, hullIndices)
+            val idxArr = hullIndices.toArray()
+            if (idxArr.size < 4) return results
+
+            val hullPts = Array(idxArr.size) { i -> srcPts[idxArr[i]] }
+            val hull2f = MatOfPoint2f(*hullPts)
+            val approx = MatOfPoint2f()
+            try {
+                val peri = Imgproc.arcLength(hull2f, true)
+
+                var eps = 0.015
+                var foundQuad = false
+                while (eps <= 0.09) {
+                    Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
+                    val pts = approx.toArray()
+                    if (pts.size == 4) {
+                        results.add(pts)
+                        foundQuad = true
+                        break
+                    }
+                    eps += 0.008
+                }
+
+                for (pentEps in listOf(0.018, 0.028, 0.04)) {
+                    Imgproc.approxPolyDP(hull2f, approx, pentEps * peri, true)
+                    val pts = approx.toArray()
+                    if (pts.size == 5) {
+                        completePentagonToQuads(pts, imgW, imgH, results)
+                        break
+                    }
+                }
+
+                if (!foundQuad && results.isEmpty()) {
+                    val rotatedRect = Imgproc.minAreaRect(hull2f)
+                    val rectArea = rotatedRect.size.width * rotatedRect.size.height
+                    if (rectArea > 0.0 && (contourArea / rectArea) > 0.84) {
+                        val boxPts = Array(4) { Point() }
+                        rotatedRect.points(boxPts)
+                        results.add(boxPts)
+                    }
+                }
+                return results
+            } finally {
+                hull2f.release()
+                approx.release()
+            }
+        } finally {
+            hullIndices.release()
+        }
+    }
+
+    /**
+     * 从非凸多边形（如 L 形装订翻折连体轮廓或手指按压凹陷轮廓）中提取长直边并按有向内法线配对求交点。
+     */
+    internal fun reconstructQuadsFromPolygonEdges(
+        poly: Array<Point>,
         imgW: Int,
         imgH: Int,
-        searchHalfPx: Int,
-        sampleCount: Int
-    ): FittedEdge? {
-        val dx = p2.x - p1.x
-        val dy = p2.y - p1.y
-        val len = hypot(dx, dy)
-        if (len < 24.0) return null
+        out: MutableList<Array<Point>>
+    ) {
+        val n = poly.size
+        if (n < 5) return
+        var signedArea2 = 0.0
+        for (i in 0 until n) {
+            val a = poly[i]
+            val b = poly[(i + 1) % n]
+            signedArea2 += a.x * b.y - b.x * a.y
+        }
+        val orient = if (signedArea2 >= 0.0) 1.0 else -1.0
+        val minEdgeLen = min(imgW, imgH) * 0.11
+        val segs = ArrayList<DirectedBoundaryLine>(n)
 
-        // 垂直于该边的单位法向量
-        val nx = -dy / len
-        val ny = dx / len
+        for (i in 0 until n) {
+            val p1 = poly[i]
+            val p2 = poly[(i + 1) % n]
+            val dx = p2.x - p1.x
+            val dy = p2.y - p1.y
+            val len = hypot(dx, dy)
+            if (len < minEdgeLen) continue
+            val tx = dx / len
+            val ty = dy / len
+            // 屏幕坐标系下顺时针多边形 signedArea2 > 0，其内法线为 (-ty, tx) * orient
+            val nx = -ty * orient
+            val ny = tx * orient
+            segs.add(
+                DirectedBoundaryLine(
+                    nx = nx,
+                    ny = ny,
+                    tx = tx,
+                    ty = ty,
+                    x0 = (p1.x + p2.x) * 0.5,
+                    y0 = (p1.y + p2.y) * 0.5,
+                    span = len,
+                    score = len
+                )
+            )
+        }
 
-        val peakPoints = ArrayList<Point>(sampleCount)
-        val pixelBuf = FloatArray(1)
+        if (segs.size < 4) return
+        val topSegs = segs.sortedByDescending { it.span }.take(10)
+        val minSep = min(imgW, imgH) * 0.18
+        val pairs = ArrayList<Pair<DirectedBoundaryLine, DirectedBoundaryLine>>(16)
 
-        // 避开靠近角点 10% 的区域，专采中间 80% 最平直的纸边段
-        for (i in 0 until sampleCount) {
-            val t = 0.10 + 0.80 * (i.toDouble() / (sampleCount - 1).coerceAtLeast(1))
-            val baseX = p1.x + dx * t
-            val baseY = p1.y + dy * t
+        for (i in 0 until topSegs.size) {
+            val l1 = topSegs[i]
+            for (j in i + 1 until topSegs.size) {
+                val l2 = topSegs[j]
+                if (l1.nx * l2.nx + l1.ny * l2.ny > -0.86) continue
+                val d12 = (l2.x0 - l1.x0) * l1.nx + (l2.y0 - l1.y0) * l1.ny
+                val d21 = (l1.x0 - l2.x0) * l2.nx + (l1.y0 - l2.y0) * l2.ny
+                if (d12 < minSep || d21 < minSep) continue
+                pairs.add(l1 to l2)
+            }
+        }
 
-            var bestGrad = 0.0
-            var bestX = baseX
-            var bestY = baseY
+        for (i in 0 until pairs.size) {
+            val (a1, a2) = pairs[i]
+            val la1 = a1.toLine2D()
+            val la2 = a2.toLine2D()
+            for (j in i + 1 until pairs.size) {
+                val (b1, b2) = pairs[j]
+                if (abs(a1.nx * b1.nx + a1.ny * b1.ny) > 0.48) continue
+                val lb1 = b1.toLine2D()
+                val lb2 = b2.toLine2D()
+                val c0 = intersectLines(la1, lb1) ?: continue
+                val c1 = intersectLines(lb1, la2) ?: continue
+                val c2 = intersectLines(la2, lb2) ?: continue
+                val c3 = intersectLines(lb2, la1) ?: continue
+                val quad = arrayOf(c0, c1, c2, c3)
+                if (quad.all { p -> p.x in (-imgW * 0.06)..(imgW * 1.06) && p.y in (-imgH * 0.06)..(imgH * 1.06) }) {
+                    out.add(quad)
+                }
+            }
+        }
+    }
 
-            for (offset in -searchHalfPx..searchHalfPx) {
-                val sx = (baseX + nx * offset).roundToInt()
-                val sy = (baseY + ny * offset).roundToInt()
-                if (sx !in 1 until (imgW - 1) || sy !in 1 until (imgH - 1)) continue
-                gradMag.get(sy, sx, pixelBuf)
-                val g = pixelBuf[0].toDouble()
-                val weighted = g * (1.0 - abs(offset) / (searchHalfPx * 2.8))
-                if (weighted > bestGrad) {
-                    bestGrad = weighted
-                    bestX = sx.toDouble()
-                    bestY = sy.toDouble()
+    internal fun completePentagonToQuads(
+        pent: Array<Point>,
+        imgW: Int,
+        imgH: Int,
+        out: MutableList<Array<Point>>
+    ) {
+        val edgeLines = Array(5) { i ->
+            val p1 = pent[i]
+            val p2 = pent[(i + 1) % 5]
+            val dx = p2.x - p1.x
+            val dy = p2.y - p1.y
+            val len = hypot(dx, dy).coerceAtLeast(1e-5)
+            Line2D(dx / len, dy / len, p1.x, p1.y)
+        }
+
+        for (skip in 0 until 5) {
+            val kept = Array(4) { k -> edgeLines[(skip + 1 + k) % 5] }
+            val c0 = intersectLines(kept[3], kept[0]) ?: continue
+            val c1 = intersectLines(kept[0], kept[1]) ?: continue
+            val c2 = intersectLines(kept[1], kept[2]) ?: continue
+            val c3 = intersectLines(kept[2], kept[3]) ?: continue
+            val quad = arrayOf(c0, c1, c2, c3)
+            val allInRange = quad.all { p ->
+                p.x in (-imgW * 0.08)..(imgW * 1.08) && p.y in (-imgH * 0.08)..(imgH * 1.08)
+            }
+            if (allInRange) {
+                out.add(quad)
+            }
+        }
+    }
+
+    /**
+     * 阴影不变周界支持度 + 内部边缘纯度 + 外部纸面延续惩罚 + 3D 透视矩形对称度综合评分：
+     * - 精准淘汰把翻折页连同桌面空隙一并包进来的外扩凸包；
+     * - 精准淘汰沿折痕斜切或停在手机阴影边界的截断梯形/子矩形。
+     */
+    private fun evaluateCandidate(
+        ordered: Array<Point>,
+        maps: DetectionFeatureMaps,
+        relaxed: Boolean
+    ): Double {
+        if (!isConvexClockwiseQuad(ordered)) return -1.0
+
+        val w = maps.width
+        val h = maps.height
+        if (ordered.any { p -> p.x < -w * 0.06 || p.x > w * 1.06 || p.y < -h * 0.06 || p.y > h * 1.06 }) {
+            return -1.0
+        }
+
+        val quadArea = computeQuadArea(ordered)
+        val areaRatio = quadArea / (w.toDouble() * h.toDouble())
+        if (areaRatio < 0.08 || areaRatio > 0.92) return -1.0
+
+        val edgeMarginX = w * 0.015
+        val edgeMarginY = h * 0.015
+        val borderCornerCount = ordered.count { pt ->
+            pt.x <= edgeMarginX || pt.x >= w - edgeMarginX ||
+                pt.y <= edgeMarginY || pt.y >= h - edgeMarginY
+        }
+        if (borderCornerCount >= 3 && areaRatio > 0.78) return -1.0
+
+        val angles = DoubleArray(4) { i ->
+            cornerAngleDegrees(ordered[(i + 3) % 4], ordered[i], ordered[(i + 1) % 4])
+        }
+        if (angles.any { it < 46.0 || it > 134.0 }) return -1.0
+
+        val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+        val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
+        val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+        val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
+        val avgW = (topW + botW) * 0.5
+        val avgH = (leftH + rightH) * 0.5
+        if (min(avgW, avgH) < 28.0) return -1.0
+        if (max(avgW, avgH) / min(avgW, avgH) > 2.6) return -1.0
+
+        val wRatio = max(topW, botW) / min(topW, botW).coerceAtLeast(1.0)
+        val hRatio = max(leftH, rightH) / min(leftH, rightH).coerceAtLeast(1.0)
+        if (wRatio > 2.25 || hRatio > 2.25) return -1.0
+
+        val field = if (maps.isChromaticBg) maps.surf else maps.lum
+
+        fun bilinear(u: Double, v: Double): Point {
+            val tx = ordered[0].x * (1.0 - u) + ordered[1].x * u
+            val ty = ordered[0].y * (1.0 - u) + ordered[1].y * u
+            val bx = ordered[3].x * (1.0 - u) + ordered[2].x * u
+            val by = ordered[3].y * (1.0 - u) + ordered[2].y * u
+            return Point(tx * (1.0 - v) + bx * v, ty * (1.0 - v) + by * v)
+        }
+
+        fun sampleField(px: Double, py: Double): Double? {
+            val ix = px.roundToInt()
+            val iy = py.roundToInt()
+            if (ix !in 0 until w || iy !in 0 until h) return null
+            return field[iy * w + ix].toDouble()
+        }
+
+        val centerVals = ArrayList<Double>(9)
+        for (u in doubleArrayOf(0.25, 0.5, 0.75)) {
+            for (v in doubleArrayOf(0.25, 0.5, 0.75)) {
+                val p = bilinear(u, v)
+                sampleField(p.x, p.y)?.let { centerVals.add(it) }
+            }
+        }
+        if (centerVals.size < 5) return -1.0
+        centerVals.sort()
+        val paperBase = centerVals[(centerVals.size * 0.65).toInt().coerceIn(0, centerVals.size - 1)]
+        if (paperBase < (if (relaxed) 75.0 else 95.0)) return -1.0
+
+        // 1. 内侧边缘纯度检验：若候选框把桌面空白三角包进框内（如连体翻折页凸包），立即重罚或淘汰
+        val marginSteps = doubleArrayOf(0.12, 0.25, 0.38, 0.50, 0.62, 0.75, 0.88)
+        var marginTotal = 0
+        var marginNonPaper = 0
+        val purityTol = if (maps.isChromaticBg) 42.0 else 125.0
+        for (t in marginSteps) {
+            val pts4 = arrayOf(
+                bilinear(t, 0.05),
+                bilinear(t, 0.95),
+                bilinear(0.05, t),
+                bilinear(0.95, t)
+            )
+            for (mp in pts4) {
+                val sv = sampleField(mp.x, mp.y) ?: continue
+                marginTotal++
+                if (sv < paperBase - purityTol) {
+                    marginNonPaper++
+                }
+            }
+        }
+        if (marginTotal == 0) return -1.0
+        val nonPaperRatio = marginNonPaper.toDouble() / marginTotal.toDouble()
+        if (nonPaperRatio > 0.24) return -1.0
+
+        // 2. 四边有向阶跃支持率 + 远端纸面延续检验（拒绝停在纸面半腰投影或折痕处的内缩假边）
+        val cx = (ordered[0].x + ordered[1].x + ordered[2].x + ordered[3].x) * 0.25
+        val cy = (ordered[0].y + ordered[1].y + ordered[2].y + ordered[3].y) * 0.25
+        val scale = maps.unitScale
+        val stepDist = 4.0 * scale
+        val farOutDist = 12.0 * scale
+        val minStep = when {
+            relaxed -> 5.0
+            maps.isChromaticBg -> 13.5
+            else -> 8.5
+        }
+        val extTol = if (maps.isChromaticBg) 26.0 else 18.0
+
+        val edgeHitRatios = DoubleArray(4)
+        val edgeExtPaperRatios = DoubleArray(4)
+        var edgeContrastSum = 0.0
+
+        for (ei in 0 until 4) {
+            val p1 = ordered[ei]
+            val p2 = ordered[(ei + 1) % 4]
+            val dx = p2.x - p1.x
+            val dy = p2.y - p1.y
+            val elen = hypot(dx, dy).coerceAtLeast(1e-4)
+            var nx = -dy / elen
+            var ny = dx / elen
+            val mx = (p1.x + p2.x) * 0.5
+            val my = (p1.y + p2.y) * 0.5
+            if ((cx - mx) * nx + (cy - my) * ny < 0.0) {
+                nx = -nx
+                ny = -ny
+            }
+
+            var hits = 0
+            var extPaper = 0
+            var valid = 0
+            for (si in 0 until 16) {
+                val t = 0.06 + 0.88 * (si / 15.0)
+                val bx = p1.x + dx * t
+                val by = p1.y + dy * t
+                var bestStep = -999.0
+                for (offBase in intArrayOf(-2, 0, 2)) {
+                    val off = offBase * scale
+                    val inVal = sampleField(bx + nx * (off + stepDist), by + ny * (off + stepDist))
+                    val outVal = sampleField(bx + nx * (off - stepDist), by + ny * (off - stepDist))
+                    if (inVal != null && outVal != null) {
+                        val s = inVal - outVal
+                        if (s > bestStep) bestStep = s
+                    }
+                }
+                val farOut = sampleField(bx - nx * farOutDist, by - ny * farOutDist)
+                if (bestStep > -900.0) {
+                    valid++
+                    if (bestStep >= minStep) {
+                        hits++
+                        edgeContrastSum += min(160.0, bestStep)
+                    } else if (farOut != null && farOut >= paperBase - extTol) {
+                        extPaper++
+                    }
+                }
+            }
+            edgeHitRatios[ei] = hits.toDouble() / valid.coerceAtLeast(1)
+            edgeExtPaperRatios[ei] = extPaper.toDouble() / valid.coerceAtLeast(1)
+        }
+
+        if ((edgeExtPaperRatios.maxOrNull() ?: 0.0) > 0.65) return -1.0
+        val strongEdges = edgeHitRatios.count { it >= (if (relaxed) 0.25 else 0.32) }
+        val minHit = edgeHitRatios.minOrNull() ?: 0.0
+        if (strongEdges < 3 || minHit < (if (relaxed) 0.12 else 0.16)) return -1.0
+
+        val anglePenalty = angles.sumOf { abs(it - 90.0) }
+        val diagAsym = abs((angles[0] + angles[2]) - 180.0) + abs((angles[1] + angles[3]) - 180.0)
+
+        val rectScore = (1.0 - anglePenalty / 90.0).coerceAtLeast(0.0) * 95.0 - diagAsym * 1.5
+        val edgeScore = (edgeHitRatios.average()) * 150.0 + (edgeContrastSum / 64.0) * 0.45
+        val areaScore = (areaRatio.coerceAtMost(0.78) / 0.78) * 48.0
+        val extPaperPenalty = edgeExtPaperRatios.sum() * 32.0
+        val purityPenalty = nonPaperRatio * 240.0
+        val borderPenalty = borderCornerCount * 10.0
+
+        return rectScore + edgeScore + areaScore - purityPenalty - extPaperPenalty - borderPenalty
+    }
+
+    /**
+     * 单向内法线梯度峰值 + IRLS Huber 直线拟合精修：
+     * 仅接纳法向朝纸内跃迁且法向分量显著大于切向分量的物理纸边点，彻底免疫翻折页内部文字行与斜折痕干扰。
+     */
+    private fun refineQuadDirectionalHuber(
+        initial: Array<Point>,
+        maps: DetectionFeatureMaps
+    ): Array<Point>? {
+        val w = maps.width
+        val h = maps.height
+        val scale = maps.unitScale
+        val field = if (maps.isChromaticBg) maps.surf else maps.lum
+        val gx = if (maps.isChromaticBg) maps.gx else maps.lGx
+        val gy = if (maps.isChromaticBg) maps.gy else maps.lGy
+
+        val cx = (initial[0].x + initial[1].x + initial[2].x + initial[3].x) * 0.25
+        val cy = (initial[0].y + initial[1].y + initial[2].y + initial[3].y) * 0.25
+        val searchHalfPx = (12.0 * scale).roundToInt().coerceAtLeast(10)
+        val stepDist = 3.5 * scale
+        val sampleCount = 24
+        val minGradIn = 18.0 / scale.pow(0.25)
+        val minStep = if (maps.isChromaticBg) 8.0 else 5.5
+
+        val fittedEdges = ArrayList<FittedEdge>(4)
+
+        for (ei in 0 until 4) {
+            val p1 = initial[ei]
+            val p2 = initial[(ei + 1) % 4]
+            val dx = p2.x - p1.x
+            val dy = p2.y - p1.y
+            val elen = hypot(dx, dy)
+            if (elen < 20.0) return null
+
+            val tx = dx / elen
+            val ty = dy / elen
+            var nx = -ty
+            var ny = tx
+            val mx = (p1.x + p2.x) * 0.5
+            val my = (p1.y + p2.y) * 0.5
+            if ((cx - mx) * nx + (cy - my) * ny < 0.0) {
+                nx = -nx
+                ny = -ny
+            }
+
+            val peaks = ArrayList<Point>(sampleCount)
+            for (si in 0 until sampleCount) {
+                val t = 0.08 + 0.84 * (si.toDouble() / (sampleCount - 1))
+                val bx = p1.x + dx * t
+                val by = p1.y + dy * t
+                var bestScore = 0.0
+                var bestPt: Point? = null
+
+                for (off in -searchHalfPx..searchHalfPx) {
+                    val sx = (bx + nx * off).roundToInt()
+                    val sy = (by + ny * off).roundToInt()
+                    val ix = (sx + nx * stepDist).roundToInt()
+                    val iy = (sy + ny * stepDist).roundToInt()
+                    val ox = (sx - nx * stepDist).roundToInt()
+                    val oy = (sy - ny * stepDist).roundToInt()
+                    if (sx !in 1 until (w - 1) || sy !in 1 until (h - 1) ||
+                        ix !in 0 until w || iy !in 0 until h ||
+                        ox !in 0 until w || oy !in 0 until h
+                    ) {
+                        continue
+                    }
+                    val gIdx = sy * w + sx
+                    val gIn = gx[gIdx] * nx + gy[gIdx] * ny
+                    val gTan = abs(gx[gIdx] * tx + gy[gIdx] * ty)
+                    val step = field[iy * w + ix] - field[oy * w + ox]
+                    if (gIn > minGradIn && gIn > 1.2 * gTan && step > minStep) {
+                        val weighted = gIn * (1.0 - abs(off).toDouble() / (searchHalfPx * 2.8))
+                        if (weighted > bestScore) {
+                            bestScore = weighted
+                            bestPt = Point(sx.toDouble(), sy.toDouble())
+                        }
+                    }
+                }
+                if (bestPt != null) {
+                    peaks.add(bestPt)
                 }
             }
 
-            if (bestGrad > 18.0) {
-                peakPoints.add(Point(bestX, bestY))
+            val hitRatio = peaks.size.toDouble() / sampleCount.toDouble()
+            val line = if (peaks.size < 6) {
+                Line2D(tx, ty, p1.x, p1.y)
+            } else {
+                fitHuberLine(peaks, tx, ty, mx, my)
+            }
+            fittedEdges.add(FittedEdge(line, hitRatio))
+        }
+
+        val tl = intersectLines(fittedEdges[3].line, fittedEdges[0].line) ?: return null
+        val tr = intersectLines(fittedEdges[0].line, fittedEdges[1].line) ?: return null
+        val br = intersectLines(fittedEdges[1].line, fittedEdges[2].line) ?: return null
+        val bl = intersectLines(fittedEdges[2].line, fittedEdges[3].line) ?: return null
+
+        val quad = arrayOf(tl, tr, br, bl)
+        val hitRatios = DoubleArray(4) { i -> fittedEdges[i].hitRatio }
+        return repairOccludedCornerFromThreeGood(quad, hitRatios, w, h)
+    }
+
+    private fun fitHuberLine(
+        peaks: List<Point>,
+        initVx: Double,
+        initVy: Double,
+        initX0: Double,
+        initY0: Double
+    ): Line2D {
+        val n = peaks.size
+        val weights = DoubleArray(n) { 1.0 }
+        var vx = initVx
+        var vy = initVy
+        var x0 = initX0
+        var y0 = initY0
+        val huberDelta = 1.35
+
+        repeat(5) {
+            var wSum = 0.0
+            var xSum = 0.0
+            var ySum = 0.0
+            for (i in 0 until n) {
+                val wt = weights[i]
+                wSum += wt
+                xSum += peaks[i].x * wt
+                ySum += peaks[i].y * wt
+            }
+            if (wSum <= 1e-6) return Line2D(vx, vy, x0, y0)
+            x0 = xSum / wSum
+            y0 = ySum / wSum
+
+            var sxx = 0.0
+            var syy = 0.0
+            var sxy = 0.0
+            for (i in 0 until n) {
+                val wt = weights[i]
+                val dx = peaks[i].x - x0
+                val dy = peaks[i].y - y0
+                sxx += wt * dx * dx
+                syy += wt * dy * dy
+                sxy += wt * dx * dy
+            }
+            val theta = 0.5 * atan2(2.0 * sxy, sxx - syy)
+            vx = cos(theta)
+            vy = sin(theta)
+
+            for (i in 0 until n) {
+                val dist = abs(-(peaks[i].x - x0) * vy + (peaks[i].y - y0) * vx)
+                weights[i] = if (dist <= huberDelta) 1.0 else (huberDelta / dist)
             }
         }
-
-        val hitRatio = peakPoints.size.toDouble() / sampleCount.coerceAtLeast(1)
-        // 哪怕某条边有一半被装订页盖住，只要剩余 >= 1/3（且至少 6 点）清晰可见，就能用可见段拟合出真实纸边直线
-        if (peakPoints.size < max(6, sampleCount / 3)) {
-            return FittedEdge(Line2D(dx / len, dy / len, p1.x, p1.y), hitRatio)
-        }
-
-        val ptsMat = MatOfPoint2f(*peakPoints.toTypedArray())
-        val lineMat = Mat()
-        return try {
-            Imgproc.fitLine(ptsMat, lineMat, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
-            val arr = FloatArray(4)
-            lineMat.get(0, 0, arr)
-            FittedEdge(
-                line = Line2D(arr[0].toDouble(), arr[1].toDouble(), arr[2].toDouble(), arr[3].toDouble()),
-                hitRatio = hitRatio
-            )
-        } finally {
-            ptsMat.release()
-            lineMat.release()
-        }
+        return Line2D(vx, vy, x0, y0)
     }
 
     /**
@@ -478,8 +1273,6 @@ object DocumentProcessor {
         val angles = DoubleArray(4) { i ->
             cornerAngleDegrees(quad[(i + 3) % 4], quad[i], quad[(i + 1) % 4])
         }
-        // 边索引：0=Top(0-1), 1=Right(1-2), 2=Bottom(2-3), 3=Left(3-0)
-        // 角 i 的两条邻边为 edge[(i + 3) % 4] 和 edge[i]；对角 (i + 2) % 4 的两条邻边为清晰主边
         var worstIdx = -1
         var worstScore = Double.MAX_VALUE
 
@@ -490,10 +1283,13 @@ object DocumentProcessor {
             val oppEdgeB = edgeHits[(i + 2) % 4]
             val angleErr = abs(angles[i] - 90.0)
             val oppAngleErr = abs(angles[(i + 2) % 4] - 90.0)
+            val diagSumErr = abs((angles[i] + angles[(i + 2) % 4]) - 180.0)
 
             val otherTwoStable = oppEdgeA >= 0.55 && oppEdgeB >= 0.55 && oppAngleErr <= 16.0
-            val thisCornerCorrupted = (adjEdgeA < 0.48 && adjEdgeB < 0.48) ||
-                (angleErr > 22.0 && min(adjEdgeA, adjEdgeB) < 0.58)
+            val thisCornerCorrupted = diagSumErr > 14.0 && (
+                (adjEdgeA < 0.48 && adjEdgeB < 0.48) ||
+                    (angleErr > 20.0 && min(adjEdgeA, adjEdgeB) < 0.58)
+                )
 
             if (otherTwoStable && thisCornerCorrupted) {
                 val cornerConfidence = (adjEdgeA + adjEdgeB) - angleErr * 0.03
@@ -522,7 +1318,6 @@ object DocumentProcessor {
 
         val repaired = quad.copyOf()
         repaired[worstIdx] = predicted
-        // 仅在推算后的 4 角整体更接近矩形时采纳，避免误改正常透视
         val oldErr = (0 until 4).sumOf { abs(angles[it] - 90.0) }
         val newErr = (0 until 4).sumOf {
             abs(cornerAngleDegrees(repaired[(it + 3) % 4], repaired[it], repaired[(it + 1) % 4]) - 90.0)
@@ -545,280 +1340,24 @@ object DocumentProcessor {
         imgW: Int,
         imgH: Int
     ): Boolean {
-        val normalDrift = max(imgW, imgH) * 0.08
-        val repairedCornerMaxDrift = max(imgW, imgH) * 0.24
+        val normalDrift = max(imgW, imgH) * 0.09
+        val repairedCornerMaxDrift = max(imgW, imgH) * 0.25
         var largeDriftCount = 0
         for (i in 0 until 4) {
             val p = refined[i]
-            if (p.x < -imgW * 0.04 || p.x > imgW * 1.04 || p.y < -imgH * 0.04 || p.y > imgH * 1.04) {
+            if (p.x < -imgW * 0.05 || p.x > imgW * 1.05 || p.y < -imgH * 0.05 || p.y > imgH * 1.05) {
                 return false
             }
             val drift = hypot(p.x - initial[i].x, p.y - initial[i].y)
             if (drift > repairedCornerMaxDrift) return false
             if (drift > normalDrift) largeDriftCount++
         }
-        // 允许最多 1 个被遮挡/翻折的角点做较大幅度回正（三点定第四点），其余 3 点保持稳定
         if (largeDriftCount > 1) return false
         for (i in 0 until 4) {
             val angle = cornerAngleDegrees(refined[(i + 3) % 4], refined[i], refined[(i + 1) % 4])
-            if (angle < 44.0 || angle > 136.0) return false
+            if (angle < 46.0 || angle > 134.0) return false
         }
         return true
-    }
-
-    private fun extractCandidatesFromContours(
-        binaryOrEdge: Mat,
-        paperScore: Mat,
-        lChannel: Mat,
-        imgW: Int,
-        imgH: Int,
-        out: MutableList<QuadCandidate>
-    ) {
-        val contours = ArrayList<MatOfPoint>()
-        val hierarchy = Mat()
-        val imageArea = imgW.toDouble() * imgH.toDouble()
-        try {
-            Imgproc.findContours(
-                binaryOrEdge,
-                contours,
-                hierarchy,
-                Imgproc.RETR_EXTERNAL,
-                Imgproc.CHAIN_APPROX_SIMPLE
-            )
-            val topContours = contours.sortedByDescending { Imgproc.contourArea(it) }.take(8)
-            for (contour in topContours) {
-                val area = Imgproc.contourArea(contour)
-                if (area < imageArea * 0.08 || area > imageArea * 0.94) continue
-
-                val candidateQuads = fitQuadsFromContour(contour, area, imgW, imgH)
-                for (quad in candidateQuads) {
-                    val ordered = orderPoints(quad)
-                    val score = evaluateCandidate(ordered, paperScore, lChannel, imgW, imgH)
-                    if (score > 0.0) {
-                        out.add(QuadCandidate(ordered, score))
-                    }
-                }
-            }
-        } finally {
-            contours.forEach { it.release() }
-            hierarchy.release()
-        }
-    }
-
-    /**
-     * 同时支持标准 4 角纸张与「装订页翻折/缺一角的 5 边形纸张」：
-     * 当凸包简化为 5 边形（4 条真纸边 + 1 条斜折边）时，自动跳过斜折边、延长其余 4 条真纸边求交点还原被遮挡的第 4 角！
-     */
-    private fun fitQuadsFromContour(
-        contour: MatOfPoint,
-        contourArea: Double,
-        imgW: Int,
-        imgH: Int
-    ): List<Array<Point>> {
-        val results = ArrayList<Array<Point>>(3)
-        val hullIndices = MatOfInt()
-        try {
-            Imgproc.convexHull(contour, hullIndices)
-            val srcPts = contour.toArray()
-            val idxArr = hullIndices.toArray()
-            if (idxArr.size < 4) return results
-
-            val hullPts = Array(idxArr.size) { i -> srcPts[idxArr[i]] }
-            val hull2f = MatOfPoint2f(*hullPts)
-            val approx = MatOfPoint2f()
-            try {
-                val peri = Imgproc.arcLength(hull2f, true)
-
-                // 1) 标准 4 顶点逼近
-                var eps = 0.015
-                var foundQuad = false
-                while (eps <= 0.09) {
-                    Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
-                    val pts = approx.toArray()
-                    if (pts.size == 4) {
-                        results.add(pts)
-                        foundQuad = true
-                        break
-                    }
-                    eps += 0.008
-                }
-
-                // 2) 缺角 5 边形补全（专门针对左上角装订页翻折把一角斜切掉的情况）
-                for (pentEps in listOf(0.018, 0.028, 0.04)) {
-                    Imgproc.approxPolyDP(hull2f, approx, pentEps * peri, true)
-                    val pts = approx.toArray()
-                    if (pts.size == 5) {
-                        completePentagonToQuads(pts, imgW, imgH, results)
-                        break
-                    }
-                }
-
-                // 3) 兜底：轮廓高度接近矩形时取最小外接矩形
-                if (!foundQuad && results.isEmpty()) {
-                    val rotatedRect = Imgproc.minAreaRect(hull2f)
-                    val rectArea = rotatedRect.size.width * rotatedRect.size.height
-                    if (rectArea > 0.0 && (contourArea / rectArea) > 0.84) {
-                        val boxPts = Array(4) { Point() }
-                        rotatedRect.points(boxPts)
-                        results.add(boxPts)
-                    }
-                }
-                return results
-            } finally {
-                hull2f.release()
-                approx.release()
-            }
-        } finally {
-            hullIndices.release()
-        }
-    }
-
-    internal fun completePentagonToQuads(
-        pent: Array<Point>,
-        imgW: Int,
-        imgH: Int,
-        out: MutableList<Array<Point>>
-    ) {
-        val edgeLines = Array(5) { i ->
-            val p1 = pent[i]
-            val p2 = pent[(i + 1) % 5]
-            val dx = p2.x - p1.x
-            val dy = p2.y - p1.y
-            val len = hypot(dx, dy).coerceAtLeast(1e-5)
-            Line2D(dx / len, dy / len, p1.x, p1.y)
-        }
-
-        // 轮流跳过 5 条边中的 1 条（假定它是装订翻折形成的斜切边），用其余 4 条边按顺序求交点
-        for (skip in 0 until 5) {
-            val kept = Array(4) { k -> edgeLines[(skip + 1 + k) % 5] }
-            val c0 = intersectLines(kept[3], kept[0]) ?: continue
-            val c1 = intersectLines(kept[0], kept[1]) ?: continue
-            val c2 = intersectLines(kept[1], kept[2]) ?: continue
-            val c3 = intersectLines(kept[2], kept[3]) ?: continue
-            val quad = arrayOf(c0, c1, c2, c3)
-            val allInRange = quad.all { p ->
-                p.x in (-imgW * 0.08)..(imgW * 1.08) && p.y in (-imgH * 0.08)..(imgH * 1.08)
-            }
-            if (allInRange) {
-                out.add(quad)
-            }
-        }
-    }
-
-    private fun evaluateCandidate(
-        ordered: Array<Point>,
-        paperScore: Mat,
-        lChannel: Mat,
-        imgW: Int,
-        imgH: Int
-    ): Double {
-        val matOfPt = MatOfPoint(*ordered)
-        val isConvex = try {
-            Imgproc.isContourConvex(matOfPt)
-        } finally {
-            matOfPt.release()
-        }
-        if (!isConvex) return -1.0
-
-        val quadArea = computeQuadArea(ordered)
-        val imageArea = imgW.toDouble() * imgH.toDouble()
-        val areaRatio = quadArea / imageArea
-        if (areaRatio < 0.08 || areaRatio > 0.90) return -1.0
-
-        val edgeMarginX = imgW * 0.02
-        val edgeMarginY = imgH * 0.02
-        val borderCornerCount = ordered.count { pt ->
-            pt.x <= edgeMarginX || pt.x >= imgW - edgeMarginX ||
-                pt.y <= edgeMarginY || pt.y >= imgH - edgeMarginY
-        }
-        if (borderCornerCount >= 3 && areaRatio > 0.72) return -1.0
-
-        var anglePenalty = 0.0
-        for (i in 0 until 4) {
-            val prev = ordered[(i + 3) % 4]
-            val curr = ordered[i]
-            val next = ordered[(i + 1) % 4]
-            val angle = cornerAngleDegrees(prev, curr, next)
-            // 放宽内角范围至 44°~136°，支持坐姿大角度斜拍形成的明显梯形纸张
-            if (angle < 44.0 || angle > 136.0) return -1.0
-            anglePenalty += abs(angle - 90.0)
-        }
-
-        val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
-        val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
-        val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
-        val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
-        val avgW = (topW + botW) * 0.5
-        val avgH = (leftH + rightH) * 0.5
-        if (min(avgW, avgH) < 30.0) return -1.0
-        val aspect = max(avgW, avgH) / min(avgW, avgH)
-        if (aspect > 2.6) return -1.0
-
-        // 放宽对边透视比至 2.25 倍，大斜角俯拍也能稳定识别
-        val wRatio = max(topW, botW) / min(topW, botW).coerceAtLeast(1.0)
-        val hRatio = max(leftH, rightH) / min(leftH, rightH).coerceAtLeast(1.0)
-        if (wRatio > 2.25 || hRatio > 2.25) return -1.0
-
-        val (insidePaper, paperContrast) = sampleRegionStats(ordered, paperScore, imgW, imgH)
-        val (insideL, lumContrast) = sampleRegionStats(ordered, lChannel, imgW, imgH)
-        val bestContrast = max(paperContrast, lumContrast)
-        if (bestContrast < 5.0 && insideL < 120.0) return -1.0
-
-        val centerX = ordered.map { it.x }.average()
-        val centerY = ordered.map { it.y }.average()
-        val centerDist = hypot((centerX - imgW * 0.5) / imgW, (centerY - imgH * 0.5) / imgH)
-        val centerBonus = (1.0 - centerDist).coerceIn(0.0, 1.0) * 20.0
-        val angleScore = (1.0 - (anglePenalty / 128.0)).coerceIn(0.0, 1.0) * 35.0
-        val areaScore = (areaRatio.coerceAtMost(0.75) / 0.75) * 30.0
-        val whitenessBonus = (insidePaper * 0.35 + insideL * 0.2).coerceIn(0.0, 120.0)
-        val contrastBonus = bestContrast.coerceIn(-25.0, 180.0) * 1.7
-        val borderPenalty = borderCornerCount * 18.0
-
-        return areaScore + angleScore + centerBonus + whitenessBonus + contrastBonus - borderPenalty
-    }
-
-    private fun sampleRegionStats(
-        ordered: Array<Point>,
-        channel: Mat,
-        imgW: Int,
-        imgH: Int
-    ): Pair<Double, Double> {
-        fun bilinear(u: Double, v: Double): Point {
-            val topX = ordered[0].x * (1 - u) + ordered[1].x * u
-            val topY = ordered[0].y * (1 - u) + ordered[1].y * u
-            val botX = ordered[3].x * (1 - u) + ordered[2].x * u
-            val botY = ordered[3].y * (1 - u) + ordered[2].y * u
-            return Point(topX * (1 - v) + botX * v, topY * (1 - v) + botY * v)
-        }
-
-        fun sampleAt(p: Point): Double? {
-            val x = p.x.roundToInt()
-            val y = p.y.roundToInt()
-            if (x !in 0 until imgW || y !in 0 until imgH) return null
-            return channel.get(y, x)?.firstOrNull()
-        }
-
-        val insideSamples = ArrayList<Double>(9)
-        for (u in listOf(0.25, 0.5, 0.75)) {
-            for (v in listOf(0.25, 0.5, 0.75)) {
-                sampleAt(bilinear(u, v))?.let { insideSamples.add(it) }
-            }
-        }
-        val outsideSamples = ArrayList<Double>(8)
-        val outsideCoords = listOf(
-            0.3 to -0.06, 0.7 to -0.06,
-            0.3 to 1.06, 0.7 to 1.06,
-            -0.06 to 0.3, -0.06 to 0.7,
-            1.06 to 0.3, 1.06 to 0.7
-        )
-        for ((u, v) in outsideCoords) {
-            sampleAt(bilinear(u, v))?.let { outsideSamples.add(it) }
-        }
-
-        if (insideSamples.isEmpty() || outsideSamples.isEmpty()) return 0.0 to 0.0
-        val insideMean = insideSamples.average()
-        val outsideMean = outsideSamples.average()
-        return insideMean to (insideMean - outsideMean)
     }
 
     private fun insetCornersSlightly(corners: DocumentCorners, fraction: Float): DocumentCorners {

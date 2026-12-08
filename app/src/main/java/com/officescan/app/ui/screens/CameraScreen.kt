@@ -80,6 +80,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.officescan.app.model.DocumentCorners
 import com.officescan.app.model.LiveDetectionHint
+import com.officescan.app.model.NormalizedPoint
 import com.officescan.app.processing.BitmapUtils
 import com.officescan.app.processing.DocumentProcessor
 import com.officescan.app.ui.theme.PrimaryBlue
@@ -311,23 +312,33 @@ fun CameraScreen(
                                     liveDetection = LiveDetectionFrame(detected, w, h)
                                 } else {
                                     val delta = averageCornerDelta(prev, detected)
-                                    if (delta > 0.14f) {
-                                        val pending = pendingJumpCorners
-                                        if (pending != null && averageCornerDelta(pending, detected) < 0.08f) {
-                                            pendingJumpCorners = null
-                                            liveDetection = LiveDetectionFrame(detected, w, h)
-                                        } else {
-                                            pendingJumpCorners = detected
+                                    when {
+                                        delta > 0.14f -> {
+                                            // 大跨度跳变需连续 2 帧位置高度一致才切换，杜绝单帧运动模糊误跳
+                                            val pending = pendingJumpCorners
+                                            if (pending != null && averageCornerDelta(pending, detected) < 0.06f) {
+                                                pendingJumpCorners = null
+                                                liveDetection = LiveDetectionFrame(lerpCorners(pending, detected, 0.5f), w, h)
+                                            } else {
+                                                pendingJumpCorners = detected
+                                            }
                                         }
-                                    } else {
-                                        pendingJumpCorners = null
-                                        liveDetection = LiveDetectionFrame(detected, w, h)
+                                        delta < 0.010f -> {
+                                            // 手持静止微抖死区：低权重 EMA 滤除像素量化微颤，使黄框稳如钉死
+                                            pendingJumpCorners = null
+                                            liveDetection = LiveDetectionFrame(lerpCorners(prev, detected, 0.25f), w, h)
+                                        }
+                                        else -> {
+                                            // 正常运镜追踪：高响应度融合配合 120Hz 插值动画紧贴纸边
+                                            pendingJumpCorners = null
+                                            liveDetection = LiveDetectionFrame(lerpCorners(prev, detected, 0.80f), w, h)
+                                        }
                                     }
                                 }
                             } else {
                                 pendingJumpCorners = null
                                 missCount++
-                                if (missCount >= 4) {
+                                if (missCount >= 5) {
                                     liveDetection = null
                                 }
                             }
@@ -677,6 +688,20 @@ private fun averageCornerDelta(a: DocumentCorners, b: DocumentCorners): Float {
         sum += hypot(la[i].x - lb[i].x, la[i].y - lb[i].y)
     }
     return sum / 4f
+}
+
+private fun lerpCorners(from: DocumentCorners, to: DocumentCorners, alpha: Float): DocumentCorners {
+    val t = alpha.coerceIn(0f, 1f)
+    fun lerpPt(a: NormalizedPoint, b: NormalizedPoint) = NormalizedPoint(
+        x = (a.x + (b.x - a.x) * t).coerceIn(0f, 1f),
+        y = (a.y + (b.y - a.y) * t).coerceIn(0f, 1f)
+    )
+    return DocumentCorners(
+        topLeft = lerpPt(from.topLeft, to.topLeft),
+        topRight = lerpPt(from.topRight, to.topRight),
+        bottomRight = lerpPt(from.bottomRight, to.bottomRight),
+        bottomLeft = lerpPt(from.bottomLeft, to.bottomLeft)
+    )
 }
 
 @Composable
