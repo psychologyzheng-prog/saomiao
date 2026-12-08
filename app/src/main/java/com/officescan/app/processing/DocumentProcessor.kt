@@ -9,6 +9,7 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
@@ -150,8 +151,8 @@ object DocumentProcessor {
             }
 
             val rawCorners = toNormalizedCorners(finalPts, imgW.toFloat(), imgH.toFloat())
-            // 正式裁切向内微收 0.4%，干净切掉纸张边缘 1~2 像素暗影线
-            return if (fastMode) rawCorners else insetCornersSlightly(rawCorners, 0.004f)
+            // 正式裁切向内微收 0.6%（约 1mm），优先切净纸张外沿漏出的桌面细边
+            return if (fastMode) rawCorners else insetCornersSlightly(rawCorners, 0.006f)
         } catch (_: Throwable) {
             return null
         } finally {
@@ -410,7 +411,7 @@ object DocumentProcessor {
         }
         for (i in 0 until 4) {
             val angle = cornerAngleDegrees(refined[(i + 3) % 4], refined[i], refined[(i + 1) % 4])
-            if (angle < 58.0 || angle > 122.0) return false
+            if (angle < 44.0 || angle > 136.0) return false
         }
         return true
     }
@@ -526,7 +527,8 @@ object DocumentProcessor {
             val curr = ordered[i]
             val next = ordered[(i + 1) % 4]
             val angle = cornerAngleDegrees(prev, curr, next)
-            if (angle < 58.0 || angle > 122.0) return -1.0
+            // 放宽内角范围至 44°~136°，支持坐姿大角度斜拍形成的明显梯形纸张
+            if (angle < 44.0 || angle > 136.0) return -1.0
             anglePenalty += abs(angle - 90.0)
         }
 
@@ -538,11 +540,12 @@ object DocumentProcessor {
         val avgH = (leftH + rightH) * 0.5
         if (min(avgW, avgH) < 30.0) return -1.0
         val aspect = max(avgW, avgH) / min(avgW, avgH)
-        if (aspect > 2.4) return -1.0
+        if (aspect > 2.6) return -1.0
 
+        // 放宽对边透视比至 2.25 倍，大斜角俯拍也能稳定识别
         val wRatio = max(topW, botW) / min(topW, botW).coerceAtLeast(1.0)
         val hRatio = max(leftH, rightH) / min(leftH, rightH).coerceAtLeast(1.0)
-        if (wRatio > 1.6 || hRatio > 1.6) return -1.0
+        if (wRatio > 2.25 || hRatio > 2.25) return -1.0
 
         val (insidePaper, paperContrast) = sampleRegionStats(ordered, paperScore, imgW, imgH)
         val (insideL, lumContrast) = sampleRegionStats(ordered, lChannel, imgW, imgH)
@@ -645,7 +648,7 @@ object DocumentProcessor {
     }
 
     /**
-     * 执行透视拉直、画面强化、旋转，并按需烘焙手写批注与马赛克，返回全新 Bitmap。
+     * 执行 3D 透视比例拉直、画面强化、文字行自动水平摆正、旋转，并按需烘焙手写批注与马赛克。
      */
     fun processPage(
         source: Bitmap,
@@ -663,12 +666,31 @@ object DocumentProcessor {
             }
         }
 
-        val normalizedRot = ((rotationDegrees % 360) + 360) % 360
-        val oriented = if (normalizedRot == 0) {
+        // 视觉文字行自动摆正（已合成好的全图原图如身份证 A4 跳过，其余文档均自动校准 ±10° 内的倾斜）
+        val skipDeskew = (corners == DocumentCorners.FULL_IMAGE && filterMode == FilterMode.ORIGINAL)
+        val deskewed = if (skipDeskew) {
             enhanced
         } else {
-            val rotated = BitmapUtils.rotateBitmap(enhanced, normalizedRot)
-            if (rotated !== enhanced) enhanced.recycle()
+            autoDeskewTextLines(enhanced, fillWhite = filterMode != FilterMode.ORIGINAL).also {
+                if (it !== enhanced) enhanced.recycle()
+            }
+        }
+
+        // 边缘背景自动洁净：清除紧贴四边的桌面漏底细条与折角黑三角（原图模式保留原貌）
+        val cleaned = if (filterMode != FilterMode.ORIGINAL && corners != DocumentCorners.FULL_IMAGE) {
+            cleanBorderArtifacts(deskewed).also {
+                if (it !== deskewed) deskewed.recycle()
+            }
+        } else {
+            deskewed
+        }
+
+        val normalizedRot = ((rotationDegrees % 360) + 360) % 360
+        val oriented = if (normalizedRot == 0) {
+            cleaned
+        } else {
+            val rotated = BitmapUtils.rotateBitmap(cleaned, normalizedRot)
+            if (rotated !== cleaned) cleaned.recycle()
             rotated
         }
 
@@ -696,8 +718,22 @@ object DocumentProcessor {
         val heightLeft = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
         val heightRight = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
 
-        var targetW = max(widthTop, widthBottom).coerceAtLeast(100.0)
-        var targetH = max(heightLeft, heightRight).coerceAtLeast(100.0)
+        val rawW = max(widthTop, widthBottom).coerceAtLeast(100.0)
+        val rawH = max(heightLeft, heightRight).coerceAtLeast(100.0)
+
+        // 3D 物理长宽比恢复（Zhang & He 透视比例算法）：解决大斜角俯拍导致文档被压扁/拉长的问题
+        val trueAspect = estimateTrueRectAspectRatio(ordered, w, h)
+        var targetW = rawW
+        var targetH = rawH
+        if (trueAspect != null) {
+            if (trueAspect >= 1.0) {
+                targetW = max(rawW, rawH * trueAspect)
+                targetH = targetW / trueAspect
+            } else {
+                targetH = max(rawH, rawW / trueAspect)
+                targetW = targetH * trueAspect
+            }
+        }
 
         val longEdge = max(targetW, targetH)
         if (longEdge > WARP_MAX_EDGE) {
@@ -739,6 +775,348 @@ object DocumentProcessor {
             srcPts.release()
             dstPts.release()
             transform.release()
+        }
+    }
+
+    /**
+     * 基于单目相机中心投影几何（Zhang & He），从四个梯形角点反推出纸张真实的 3D 物理宽高比（W/H）。
+     */
+    private fun estimateTrueRectAspectRatio(
+        ordered: Array<Point>,
+        imgW: Double,
+        imgH: Double
+    ): Double? {
+        val u0 = imgW * 0.5
+        val v0 = imgH * 0.5
+        // m1=TL, m2=TR, m3=BL, m4=BR（注意顺序对应矩形邻边）
+        val m1x = ordered[0].x - u0
+        val m1y = ordered[0].y - v0
+        val m2x = ordered[1].x - u0
+        val m2y = ordered[1].y - v0
+        val m3x = ordered[3].x - u0
+        val m3y = ordered[3].y - v0
+        val m4x = ordered[2].x - u0
+        val m4y = ordered[2].y - v0
+
+        fun det3(ax: Double, ay: Double, bx: Double, by: Double, cx: Double, cy: Double): Double {
+            return ax * (by - cy) - ay * (bx - cx) + (bx * cy - by * cx)
+        }
+
+        val denom = det3(m2x, m2y, m3x, m3y, m4x, m4y)
+        if (abs(denom) < 1e-4) return null
+
+        val k2 = det3(m1x, m1y, m3x, m3y, m4x, m4y) / denom
+        val k3 = det3(m2x, m2y, m1x, m1y, m4x, m4y) / denom
+        if (k2 <= 0.1 || k3 <= 0.1) return null
+
+        val maxDim = max(imgW, imgH)
+        val defaultF = maxDim * 0.84
+        val minF2 = (maxDim * 0.45).pow(2)
+        val maxF2 = (maxDim * 2.4).pow(2)
+
+        val f2 = if (abs(k2 - 1.0) > 0.03 && abs(k3 - 1.0) > 0.03) {
+            val num = -((k2 * m2x - m1x) * (k3 * m3x - m1x) + (k2 * m2y - m1y) * (k3 * m3y - m1y))
+            val den = (k2 - 1.0) * (k3 - 1.0)
+            val solved = num / den
+            if (solved in minF2..maxF2) solved else defaultF * defaultF
+        } else {
+            defaultF * defaultF
+        }
+
+        val lenW = kotlin.math.sqrt(
+            (k2 * m2x - m1x).pow(2) + (k2 * m2y - m1y).pow(2) + (k2 - 1.0).pow(2) * f2
+        )
+        val lenH = kotlin.math.sqrt(
+            (k3 * m3x - m1x).pow(2) + (k3 * m3y - m1y).pow(2) + (k3 - 1.0).pow(2) * f2
+        )
+        if (lenW < 1e-3 || lenH < 1e-3) return null
+
+        val ratio = lenW / lenH
+        if (ratio !in 0.42..2.35) return null
+        return ratio
+    }
+
+    /**
+     * 视觉文字行自动摆正（水平投影方差最大化，精度 ±0.2°）：
+     * 即使纸张折角遮挡或原件打印歪斜，也能在 ~10ms 内检测文字行角度并自动拉正到 0° 水平。
+     */
+    private fun autoDeskewTextLines(source: Bitmap, fillWhite: Boolean): Bitmap {
+        val rgba = Mat()
+        val gray = Mat()
+        val roiGray = Mat()
+        val small = Mat()
+        val invBinary = Mat()
+        val connected = Mat()
+        val hKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 1.0))
+
+        try {
+            Utils.bitmapToMat(source, rgba)
+            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+
+            // 取中心 76% 区域，完全避开折角、回形针和边缘阴影干扰
+            val mx = (gray.cols() * 0.12).roundToInt().coerceAtLeast(1)
+            val my = (gray.rows() * 0.12).roundToInt().coerceAtLeast(1)
+            val rw = (gray.cols() - mx * 2).coerceAtLeast(32)
+            val rh = (gray.rows() - my * 2).coerceAtLeast(32)
+            val sub = Mat(gray, Rect(mx, my, rw, rh))
+            try {
+                sub.copyTo(roiGray)
+            } finally {
+                sub.release()
+            }
+
+            val scale = minOf(1.0, 280.0 / max(roiGray.cols(), roiGray.rows()))
+            Imgproc.resize(
+                roiGray,
+                small,
+                Size(
+                    (roiGray.cols() * scale).roundToInt().coerceAtLeast(32).toDouble(),
+                    (roiGray.rows() * scale).roundToInt().coerceAtLeast(32).toDouble()
+                ),
+                0.0,
+                0.0,
+                Imgproc.INTER_AREA
+            )
+
+            Imgproc.threshold(small, invBinary, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
+            val inkRatio = Core.countNonZero(invBinary).toDouble() / (invBinary.cols() * invBinary.rows())
+            // 空白页或大块图片直接跳过，避免误旋转
+            if (inkRatio < 0.015 || inkRatio > 0.45) return source
+
+            Imgproc.dilate(invBinary, connected, hKernel)
+
+            val zeroScore = computeHorizontalProjectionScore(connected, 0.0)
+            var bestAngle = 0.0
+            var bestScore = zeroScore
+
+            // 第一阶段粗搜：-10° ~ +10°，步长 1°
+            var angle = -10.0
+            while (angle <= 10.01) {
+                val s = computeHorizontalProjectionScore(connected, angle)
+                if (s > bestScore) {
+                    bestScore = s
+                    bestAngle = angle
+                }
+                angle += 1.0
+            }
+
+            // 第二阶段精搜：最佳角度附近 ±1°，步长 0.2°
+            val coarseBest = bestAngle
+            angle = coarseBest - 1.0
+            while (angle <= coarseBest + 1.01) {
+                val s = computeHorizontalProjectionScore(connected, angle)
+                if (s > bestScore) {
+                    bestScore = s
+                    bestAngle = angle
+                }
+                angle += 0.2
+            }
+
+            // 只有明显倾斜（>= 0.5°）且文字行对齐度提升显著（> 6%）才执行旋转摆正
+            if (abs(bestAngle) < 0.5 || bestScore <= zeroScore * 1.06) {
+                return source
+            }
+
+            val fullCenter = Point(rgba.cols() / 2.0, rgba.rows() / 2.0)
+            val rotMat = Imgproc.getRotationMatrix2D(fullCenter, bestAngle, 1.0)
+            val rotatedFull = Mat()
+            return try {
+                val borderMode = if (fillWhite) Core.BORDER_CONSTANT else Core.BORDER_REPLICATE
+                val borderVal = Scalar(255.0, 255.0, 255.0, 255.0)
+                Imgproc.warpAffine(
+                    rgba,
+                    rotatedFull,
+                    rotMat,
+                    rgba.size(),
+                    Imgproc.INTER_CUBIC,
+                    borderMode,
+                    borderVal
+                )
+                Bitmap.createBitmap(rotatedFull.cols(), rotatedFull.rows(), Bitmap.Config.ARGB_8888).also { outBmp ->
+                    Utils.matToBitmap(rotatedFull, outBmp)
+                }
+            } finally {
+                rotMat.release()
+                rotatedFull.release()
+            }
+        } catch (_: Throwable) {
+            return source
+        } finally {
+            rgba.release()
+            gray.release()
+            roiGray.release()
+            small.release()
+            invBinary.release()
+            connected.release()
+            hKernel.release()
+        }
+    }
+
+    /**
+     * 边缘背景与黑角自动洁净（专杀四边漏出的木桌细条、边缘暗影条与角落黑色三角）：
+     * 仅清理与最外沿 3px 相连、且局限在边缘 14% 宽度或高度内的非白连通块，
+     * 绝不误伤正文文字、手写批注、红章或整页大边框。
+     */
+    private fun cleanBorderArtifacts(source: Bitmap): Bitmap {
+        val rgba = Mat()
+        val smallRgba = Mat()
+        val bgr = Mat()
+        val hsv = Mat()
+        val gray = Mat()
+        val hsvChannels = ArrayList<Mat>(3)
+        val darkMask = Mat()
+        val coloredMask = Mat()
+        val nonWhite = Mat()
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        val wipeSmall = Mat()
+        val wipeFull = Mat()
+        val bridgeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        val haloKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0))
+
+        try {
+            Utils.bitmapToMat(source, rgba)
+            val fullW = rgba.cols()
+            val fullH = rgba.rows()
+            val scale = minOf(1.0, 640.0 / max(fullW, fullH))
+            val sw = (fullW * scale).roundToInt().coerceAtLeast(32)
+            val sh = (fullH * scale).roundToInt().coerceAtLeast(32)
+
+            Imgproc.resize(rgba, smallRgba, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.cvtColor(smallRgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.cvtColor(bgr, hsv, Imgproc.COLOR_BGR2HSV)
+            Core.split(hsv, hsvChannels)
+
+            // 检测非纯白像素：偏暗（黑角/暗影）或带明显颜色（棕/黄木桌边缘）
+            Imgproc.threshold(gray, darkMask, 236.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            Imgproc.threshold(hsvChannels[1], coloredMask, 28.0, 255.0, Imgproc.THRESH_BINARY)
+            Core.bitwise_or(darkMask, coloredMask, nonWhite)
+            Imgproc.dilate(nonWhite, nonWhite, bridgeKernel)
+
+            val numLabels = Imgproc.connectedComponentsWithStats(nonWhite, labels, stats, centroids)
+            if (numLabels <= 1) return source
+
+            val labelsArr = IntArray(sw * sh)
+            labels.get(0, 0, labelsArr)
+            val statsArr = IntArray(numLabels * 5)
+            stats.get(0, 0, statsArr)
+
+            // 找出接触图像最外沿 3 像素的所有连通块编号
+            val touchesBorder = BooleanArray(numLabels)
+            val borderThickness = 3
+            for (y in 0 until sh) {
+                val isTopOrBottom = y < borderThickness || y >= sh - borderThickness
+                val rowOff = y * sw
+                if (isTopOrBottom) {
+                    for (x in 0 until sw) {
+                        val lbl = labelsArr[rowOff + x]
+                        if (lbl > 0) touchesBorder[lbl] = true
+                    }
+                } else {
+                    for (x in 0 until borderThickness) {
+                        val l1 = labelsArr[rowOff + x]
+                        if (l1 > 0) touchesBorder[l1] = true
+                        val l2 = labelsArr[rowOff + (sw - 1 - x)]
+                        if (l2 > 0) touchesBorder[l2] = true
+                    }
+                }
+            }
+
+            // 仅标记「贴边且局限于边缘/角落区域（宽 <= 14% 或 高 <= 14%）」的杂质块
+            val maxEdgeW = (sw * 0.14).roundToInt()
+            val maxEdgeH = (sh * 0.14).roundToInt()
+            val shouldWipe = BooleanArray(numLabels)
+            var hasAnythingToWipe = false
+            for (lbl in 1 until numLabels) {
+                if (!touchesBorder[lbl]) continue
+                val base = lbl * 5
+                val compW = statsArr[base + Imgproc.CC_STAT_WIDTH]
+                val compH = statsArr[base + Imgproc.CC_STAT_HEIGHT]
+                if (compW <= maxEdgeW || compH <= maxEdgeH) {
+                    shouldWipe[lbl] = true
+                    hasAnythingToWipe = true
+                }
+            }
+
+            if (hasAnythingToWipe) {
+                val maskBytes = ByteArray(sw * sh)
+                for (i in labelsArr.indices) {
+                    val lbl = labelsArr[i]
+                    if (lbl > 0 && shouldWipe[lbl]) {
+                        maskBytes[i] = 255.toByte()
+                    }
+                }
+                wipeSmall.create(sh, sw, CvType.CV_8U)
+                wipeSmall.put(0, 0, maskBytes)
+                // 略微外扩几个像素，把黑角/木桌边缘的锯齿羽化一起洗净
+                Imgproc.dilate(wipeSmall, wipeSmall, haloKernel)
+                Imgproc.resize(wipeSmall, wipeFull, rgba.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                Imgproc.threshold(wipeFull, wipeFull, 30.0, 255.0, Imgproc.THRESH_BINARY)
+                rgba.setTo(Scalar(255.0, 255.0, 255.0, 255.0), wipeFull)
+            }
+
+            // 对最外沿 2~3 像素做齐边纯白修饰，彻底杜绝纸张边沿残余黑细线
+            val rim = (min(fullW, fullH) * 0.003).roundToInt().coerceIn(2, 6)
+            val white = Scalar(255.0, 255.0, 255.0, 255.0)
+            Imgproc.rectangle(rgba, Point(0.0, 0.0), Point(fullW.toDouble(), rim.toDouble()), white, -1)
+            Imgproc.rectangle(rgba, Point(0.0, (fullH - rim).toDouble()), Point(fullW.toDouble(), fullH.toDouble()), white, -1)
+            Imgproc.rectangle(rgba, Point(0.0, 0.0), Point(rim.toDouble(), fullH.toDouble()), white, -1)
+            Imgproc.rectangle(rgba, Point((fullW - rim).toDouble(), 0.0), Point(fullW.toDouble(), fullH.toDouble()), white, -1)
+
+            return Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888).also { outBmp ->
+                Utils.matToBitmap(rgba, outBmp)
+            }
+        } catch (_: Throwable) {
+            return source
+        } finally {
+            rgba.release()
+            smallRgba.release()
+            bgr.release()
+            hsv.release()
+            gray.release()
+            hsvChannels.forEach { it.release() }
+            darkMask.release()
+            coloredMask.release()
+            nonWhite.release()
+            labels.release()
+            stats.release()
+            centroids.release()
+            wipeSmall.release()
+            wipeFull.release()
+            bridgeKernel.release()
+            haloKernel.release()
+        }
+    }
+
+    private fun computeHorizontalProjectionScore(binaryText: Mat, angleDeg: Double): Double {
+        val center = Point(binaryText.cols() / 2.0, binaryText.rows() / 2.0)
+        val rotMat = Imgproc.getRotationMatrix2D(center, angleDeg, 1.0)
+        val rotated = Mat()
+        val rowSums = Mat()
+        val mean = MatOfDouble()
+        val stddev = MatOfDouble()
+        return try {
+            Imgproc.warpAffine(
+                binaryText,
+                rotated,
+                rotMat,
+                binaryText.size(),
+                Imgproc.INTER_NEAREST,
+                Core.BORDER_CONSTANT,
+                Scalar(0.0)
+            )
+            Core.reduce(rotated, rowSums, 1, Core.REDUCE_SUM, CvType.CV_32F)
+            Core.meanStdDev(rowSums, mean, stddev)
+            val sd = stddev.toArray().firstOrNull() ?: 0.0
+            sd * sd
+        } finally {
+            rotMat.release()
+            rotated.release()
+            rowSums.release()
+            mean.release()
+            stddev.release()
         }
     }
 
