@@ -1621,10 +1621,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 联动取景框已锁定的金框与高清重检结果，保证「所见即所得」：
-     * - 先校验分析流与实拍图宽高比一致性（相对偏差 <= 5%），防止跨比例坐标错位；
-     * - 若高清重检与取景金框一致（平均偏差 <= 10%），采用更精细的高清重检坐标；
-     * - 若高清重检未检出或发生剧烈跳变（如按快门瞬间误抓翻折页），优先信任用户亲眼对准的实时金框。
+     * 联动取景框已锁定的金框与实拍高清重检结果：
+     * - 实拍图无预览流 EMA 延迟且分辨率更高，只要高清重检成功且面积未异常坍缩，始终优先采用高清重检精修角点；
+     * - 仅当高清重检未检出（如闪光灯瞬态反光）或异常塌缩为局部小碎片时，才用同比例取景金框平滑兜底。
      */
     private fun resolveCaptureCorners(
         source: Bitmap,
@@ -1640,6 +1639,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (fullDetected == null) return liveHint.corners
+        val hintArea = normalizedQuadArea(liveHint.corners)
+        val fullArea = normalizedQuadArea(fullDetected)
         val la = liveHint.corners.toList()
         val lb = fullDetected.toList()
         var avgDiff = 0f
@@ -1647,7 +1648,22 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             avgDiff += hypot(la[i].x - lb[i].x, la[i].y - lb[i].y)
         }
         avgDiff /= 4f
-        return if (avgDiff > 0.10f) liveHint.corners else fullDetected
+        return if (hintArea > 0.08f && fullArea < hintArea * 0.52f && avgDiff > 0.14f) {
+            liveHint.corners
+        } else {
+            fullDetected
+        }
+    }
+
+    private fun normalizedQuadArea(corners: DocumentCorners): Float {
+        val pts = corners.toList()
+        var sum = 0f
+        for (i in 0 until 4) {
+            val a = pts[i]
+            val b = pts[(i + 1) % 4]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return abs(sum) * 0.5f
     }
 
     override fun onCleared() {

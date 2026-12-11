@@ -1,8 +1,13 @@
 package com.officescan.app.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.MotionEvent
@@ -70,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,8 +95,11 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 private enum class LightMode(val label: String) {
     OFF("关灯"),
@@ -104,7 +113,15 @@ private data class LiveDetectionFrame(
     val sourceHeight: Int
 )
 
+private data class CameraLevelReading(
+    val isOverhead: Boolean,
+    val rollDeg: Float,
+    val pitchDeg: Float,
+    val totalTiltDeg: Float
+)
+
 private val TrackingFrameColor = Color(0xFFFFCA28)
+private val LevelAlignedColor = Color(0xFF00E676)
 
 @Composable
 fun CameraScreen(
@@ -162,6 +179,70 @@ fun CameraScreen(
     var isCapturing by remember { mutableStateOf(false) }
     var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
     var liveDetection by remember { mutableStateOf<LiveDetectionFrame?>(null) }
+    var levelReading by remember { mutableStateOf<CameraLevelReading?>(null) }
+
+    // 重力水平仪监听：俯拍桌面自动显示双十字靶心，立拍墙面自动切换水平线，退出即注销零耗电
+    DisposableEffect(context) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        var initialized = false
+        var gxSmooth = 0f
+        var gySmooth = 0f
+        var gzSmooth = 9.81f
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (event.values.size < 3) return
+                val rx = event.values[0]
+                val ry = event.values[1]
+                val rz = event.values[2]
+                if (!initialized) {
+                    gxSmooth = rx
+                    gySmooth = ry
+                    gzSmooth = rz
+                    initialized = true
+                } else {
+                    val alpha = 0.18f
+                    gxSmooth += (rx - gxSmooth) * alpha
+                    gySmooth += (ry - gySmooth) * alpha
+                    gzSmooth += (rz - gzSmooth) * alpha
+                }
+
+                val absGz = abs(gzSmooth)
+                levelReading = if (absGz >= 5.2f) {
+                    val signZ = if (gzSmooth >= 0f) 1f else -1f
+                    val roll = Math.toDegrees(atan2((gxSmooth * signZ).toDouble(), absGz.toDouble())).toFloat()
+                    val pitch = Math.toDegrees(atan2((gySmooth * signZ).toDouble(), absGz.toDouble())).toFloat()
+                    CameraLevelReading(
+                        isOverhead = true,
+                        rollDeg = roll,
+                        pitchDeg = pitch,
+                        totalTiltDeg = hypot(roll, pitch)
+                    )
+                } else {
+                    val roll = Math.toDegrees(atan2(gxSmooth.toDouble(), gySmooth.toDouble())).toFloat()
+                    CameraLevelReading(
+                        isOverhead = false,
+                        rollDeg = roll,
+                        pitchDeg = 0f,
+                        totalTiltDeg = abs(roll)
+                    )
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        if (sensorManager != null && gravitySensor != null) {
+            sensorManager.registerListener(listener, gravitySensor, SensorManager.SENSOR_DELAY_UI)
+        }
+
+        onDispose {
+            sensorManager?.unregisterListener(listener)
+        }
+    }
 
     // 8 个角点坐标动画器：首次锁定瞬时吸附，后续以屏幕最高刷新率（120Hz）丝滑平滑跟随
     val animCoords = remember { List(8) { Animatable(0f) } }
@@ -519,6 +600,94 @@ fun CameraScreen(
                         radius = 30.dp.toPx(),
                         center = pt,
                         style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+
+                // 智能水平仪准星（俯拍双十字吸附靶心 / 立拍水平校准线）
+                levelReading?.let { lvl ->
+                    val cx = size.width * 0.5f
+                    val cy = size.height * 0.5f
+                    if (lvl.isOverhead) {
+                        val aligned = lvl.totalTiltDeg <= 2.5f
+                        val arm = 10.dp.toPx()
+                        val ringRadius = 16.dp.toPx()
+                        val strokePx = 1.6.dp.toPx()
+
+                        if (aligned) {
+                            drawCircle(
+                                color = LevelAlignedColor.copy(alpha = 0.85f),
+                                radius = ringRadius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = strokePx)
+                            )
+                            drawLine(LevelAlignedColor, Offset(cx - arm, cy), Offset(cx + arm, cy), strokePx, StrokeCap.Round)
+                            drawLine(LevelAlignedColor, Offset(cx, cy - arm), Offset(cx, cy + arm), strokePx, StrokeCap.Round)
+                        } else {
+                            val baseColor = Color.White.copy(alpha = 0.42f)
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.22f),
+                                radius = ringRadius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = 1.2.dp.toPx())
+                            )
+                            drawLine(baseColor, Offset(cx - arm, cy), Offset(cx + arm, cy), 1.4.dp.toPx(), StrokeCap.Round)
+                            drawLine(baseColor, Offset(cx, cy - arm), Offset(cx, cy + arm), 1.4.dp.toPx(), StrokeCap.Round)
+
+                            val pxPerDeg = 2.1.dp.toPx()
+                            var dx = lvl.rollDeg * pxPerDeg
+                            var dy = -lvl.pitchDeg * pxPerDeg
+                            val dist = hypot(dx, dy)
+                            val maxOff = 38.dp.toPx()
+                            if (dist > maxOff && dist > 1e-3f) {
+                                dx = dx / dist * maxOff
+                                dy = dy / dist * maxOff
+                            }
+                            val fx = cx + dx
+                            val fy = cy + dy
+                            val floatColor = TrackingFrameColor.copy(alpha = 0.88f)
+                            drawLine(floatColor, Offset(fx - arm, fy), Offset(fx + arm, fy), strokePx, StrokeCap.Round)
+                            drawLine(floatColor, Offset(fx, fy - arm), Offset(fx, fy + arm), strokePx, StrokeCap.Round)
+                        }
+                    } else {
+                        val aligned = lvl.totalTiltDeg <= 1.8f
+                        val barHalf = 26.dp.toPx()
+                        val gap = 32.dp.toPx()
+                        val tickLen = 10.dp.toPx()
+                        val strokePx = 1.7.dp.toPx()
+                        val refColor = if (aligned) LevelAlignedColor else Color.White.copy(alpha = 0.45f)
+                        val barColor = if (aligned) LevelAlignedColor else TrackingFrameColor.copy(alpha = 0.88f)
+
+                        drawLine(refColor, Offset(cx - gap - tickLen, cy), Offset(cx - gap, cy), strokePx, StrokeCap.Round)
+                        drawLine(refColor, Offset(cx + gap, cy), Offset(cx + gap + tickLen, cy), strokePx, StrokeCap.Round)
+                        val drawAngle = if (aligned) 0f else -lvl.rollDeg.coerceIn(-45f, 45f)
+                        rotate(degrees = drawAngle, pivot = Offset(cx, cy)) {
+                            drawLine(barColor, Offset(cx - barHalf, cy), Offset(cx + barHalf, cy), strokePx, StrokeCap.Round)
+                        }
+                    }
+                }
+            }
+
+            // 明显倾斜时在取景器上方显示温和倾角提示，端平后自动隐去不挡画面
+            val tiltBanner = levelReading?.let { lvl ->
+                if (lvl.isOverhead && lvl.totalTiltDeg >= 8.0f) {
+                    "手机倾斜 ${lvl.totalTiltDeg.roundToInt()}° · 双十字重合拍出更端正"
+                } else if (!lvl.isOverhead && lvl.totalTiltDeg >= 5.0f) {
+                    "侧倾 ${lvl.totalTiltDeg.roundToInt()}° · 对齐水平线更端正"
+                } else null
+            }
+            if (tiltBanner != null) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.52f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp)
+                ) {
+                    Text(
+                        text = tiltBanner,
+                        color = TrackingFrameColor,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
             }

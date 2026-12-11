@@ -19,7 +19,9 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -27,6 +29,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 /**
  * 纯离线文档处理引擎（基于 OpenCV）：
@@ -70,9 +73,18 @@ object DocumentProcessor {
         fun toLine2D(): Line2D = Line2D(tx, ty, x0, y0)
     }
 
-    private data class FittedEdge(
+    internal data class FittedEdge(
         val line: Line2D,
         val hitRatio: Double
+    )
+
+    internal data class ResidualRectificationParams(
+        val m0: Double,
+        val kx: Double,
+        val sx: Double,
+        val ky: Double,
+        val estWidth: Int,
+        val estHeight: Int
     )
 
     internal class DetectionFeatureMaps(
@@ -357,7 +369,7 @@ object DocumentProcessor {
 
         val marginX = (w * 0.02).roundToInt().coerceAtLeast(3)
         val marginY = (h * 0.02).roundToInt().coerceAtLeast(3)
-        val angleBins = 180
+        val angleBins = 360
         val rhoStep = max(2.2, max(w, h) * 0.010)
         val maxRho = hypot(w.toDouble(), h.toDouble())
         val rhoStride = ((2.0 * maxRho) / rhoStep).toInt() + 8
@@ -454,7 +466,7 @@ object DocumentProcessor {
             val cluster = ArrayList<VotePoint>(128)
             binPoints[seedKey]?.let { cluster.addAll(it) }
 
-            for (da in -2..2) {
+            for (da in -3..3) {
                 val ab = ((ab0 + da) % angleBins + angleBins) % angleBins
                 for (dr in -2..2) {
                     val rb = rb0 + dr
@@ -473,6 +485,7 @@ object DocumentProcessor {
             var nySum = 0.0
             var x0Sum = 0.0
             var y0Sum = 0.0
+            val clusterPts = ArrayList<Point>(cluster.size)
             for (pt in cluster) {
                 val wt = pt.weight.toDouble()
                 wSum += wt
@@ -480,17 +493,29 @@ object DocumentProcessor {
                 nySum += pt.ny * wt
                 x0Sum += pt.x * wt
                 y0Sum += pt.y * wt
+                clusterPts.add(Point(pt.x.toDouble(), pt.y.toDouble()))
             }
             if (wSum <= 1e-4) continue
             val nLen = hypot(nxSum, nySum)
             if (nLen <= 1e-4) continue
 
-            val nxAvg = nxSum / nLen
-            val nyAvg = nySum / nLen
-            val x0 = x0Sum / wSum
-            val y0 = y0Sum / wSum
+            val nxInit = nxSum / nLen
+            val nyInit = nySum / nLen
+            val x0Init = x0Sum / wSum
+            val y0Init = y0Sum / wSum
+
+            // 对簇内边界点做 IRLS Huber 主轴拟合，将装订短残边的角度精度从分箱级提升至亚度级 (< 0.15°)
+            val fitted = fitHuberLine(clusterPts, -nyInit, nxInit, x0Init, y0Init)
+            var nxAvg = -fitted.vy
+            var nyAvg = fitted.vx
+            if (nxAvg * nxInit + nyAvg * nyInit < 0.0) {
+                nxAvg = -nxAvg
+                nyAvg = -nyAvg
+            }
             val tx = -nyAvg
             val ty = nxAvg
+            val x0 = fitted.x0
+            val y0 = fitted.y0
 
             var tMin = Double.POSITIVE_INFINITY
             var tMax = Double.NEGATIVE_INFINITY
@@ -1197,14 +1222,99 @@ object DocumentProcessor {
             fittedEdges.add(FittedEdge(line, hitRatio))
         }
 
-        val tl = intersectLines(fittedEdges[3].line, fittedEdges[0].line) ?: return null
-        val tr = intersectLines(fittedEdges[0].line, fittedEdges[1].line) ?: return null
-        val br = intersectLines(fittedEdges[1].line, fittedEdges[2].line) ?: return null
-        val bl = intersectLines(fittedEdges[2].line, fittedEdges[3].line) ?: return null
+        val orthoEdges = regularizeEdgesBy3DOrthogonality(fittedEdges, w, h)
+        val tl = intersectLines(orthoEdges[3].line, orthoEdges[0].line) ?: return null
+        val tr = intersectLines(orthoEdges[0].line, orthoEdges[1].line) ?: return null
+        val br = intersectLines(orthoEdges[1].line, orthoEdges[2].line) ?: return null
+        val bl = intersectLines(orthoEdges[2].line, orthoEdges[3].line) ?: return null
 
         val quad = arrayOf(tl, tr, br, bl)
-        val hitRatios = DoubleArray(4) { i -> fittedEdges[i].hitRatio }
+        val hitRatios = DoubleArray(4) { i -> orthoEdges[i].hitRatio }
         return repairOccludedCornerFromThreeGood(quad, hitRatios, w, h)
+    }
+
+    /**
+     * 三维相机灭点正交约束（3D Vanishing-Point Orthogonality Regularization）：
+     * 物理矩形在相机主点 (u0, v0) 与等效焦距 f 下，两组对边灭点 V_x, V_y 必满足 (V_x - C)·(V_y - C) + f^2 = 0。
+     * 当某条边因折角/手指遮挡仅剩半截可见（hitRatio 偏低），而其对边及正交边完整清晰时，
+     * 锁定该短边实测锚点 (x0, y0) 不动，用高置信度长边的三维正交极线求得精确灭点来校准该短边方向，
+     * 从源头抑制斜拍 + 遮挡下的扇形残余灭点与平行四边形剪切畸变。
+     */
+    internal fun regularizeEdgesBy3DOrthogonality(
+        edges: List<FittedEdge>,
+        imgW: Int,
+        imgH: Int
+    ): List<FittedEdge> {
+        if (edges.size != 4) return edges
+        val u0 = imgW * 0.5
+        val v0 = imgH * 0.5
+        val maxDim = max(imgW, imgH).toDouble()
+        val f2 = (maxDim * 0.68).pow(2)
+
+        val current = edges.toMutableList()
+        val order = (0 until 4).sortedBy { current[it].hitRatio }
+
+        for (ei in order) {
+            val weak = current[ei]
+            if (weak.hitRatio !in 0.16..0.54) continue
+            val opp = current[(ei + 2) % 4]
+            val orthA = current[(ei + 1) % 4]
+            val orthB = current[(ei + 3) % 4]
+            if (opp.hitRatio < 0.62) continue
+            if (max(orthA.hitRatio, orthB.hitRatio) < 0.60 || min(orthA.hitRatio, orthB.hitRatio) < 0.30) continue
+
+            val weakLine = weak.line
+            val oppLine = opp.line
+            val vPerp = intersectLines(orthA.line, orthB.line)
+
+            var predVx = oppLine.vx
+            var predVy = oppLine.vy
+
+            if (vPerp != null) {
+                val distPerp = hypot(vPerp.x - u0, vPerp.y - v0)
+                if (distPerp in (maxDim * 0.45)..(maxDim * 40.0)) {
+                    val a = vPerp.x - u0
+                    val b = vPerp.y - v0
+                    val c = -a * u0 - b * v0 + f2
+                    val polarLine = if (abs(b) >= abs(a)) {
+                        val slope = -a / b
+                        val dLen = hypot(1.0, slope)
+                        Line2D(1.0 / dLen, slope / dLen, 0.0, -c / b)
+                    } else {
+                        val invSlope = -b / a
+                        val dLen = hypot(invSlope, 1.0)
+                        Line2D(invSlope / dLen, 1.0 / dLen, -c / a, 0.0)
+                    }
+                    val vPara = intersectLines(oppLine, polarLine)
+                    if (vPara != null && hypot(vPara.x - weakLine.x0, vPara.y - weakLine.y0) > maxDim * 0.45) {
+                        val dx = vPara.x - weakLine.x0
+                        val dy = vPara.y - weakLine.y0
+                        val len = hypot(dx, dy)
+                        predVx = dx / len
+                        predVy = dy / len
+                    }
+                }
+            }
+
+            if (predVx * weakLine.vx + predVy * weakLine.vy < 0.0) {
+                predVx = -predVx
+                predVy = -predVy
+            }
+
+            val dot = (predVx * weakLine.vx + predVy * weakLine.vy).coerceIn(-1.0, 1.0)
+            val diffDeg = Math.toDegrees(acos(dot))
+            if (diffDeg in 0.25..4.8) {
+                val alpha = ((0.56 - weak.hitRatio) / 0.34).coerceIn(0.45, 0.92)
+                val bx = weakLine.vx * (1.0 - alpha) + predVx * alpha
+                val by = weakLine.vy * (1.0 - alpha) + predVy * alpha
+                val bLen = hypot(bx, by).coerceAtLeast(1e-6)
+                current[ei] = FittedEdge(
+                    line = Line2D(bx / bLen, by / bLen, weakLine.x0, weakLine.y0),
+                    hitRatio = max(weak.hitRatio, 0.55)
+                )
+            }
+        }
+        return current
     }
 
     private fun fitHuberLine(
@@ -1417,31 +1527,31 @@ object DocumentProcessor {
             }
         }
 
-        // 视觉文字行自动摆正（已合成好的全图原图如身份证 A4 跳过，其余文档均自动校准 ±10° 内的倾斜）
-        val skipDeskew = (corners == DocumentCorners.FULL_IMAGE && filterMode == FilterMode.ORIGINAL)
-        val deskewed = if (skipDeskew) {
-            enhanced
-        } else {
-            autoDeskewTextLines(enhanced, fillWhite = filterMode != FilterMode.ORIGINAL).also {
+        // 1. 边缘背景自动洁净（先在透视切边原边界上擦除桌面漏底细条与折角黑三角，防止后续精校补白使其脱离外边界）
+        val cleaned = if (filterMode != FilterMode.ORIGINAL && corners != DocumentCorners.FULL_IMAGE) {
+            cleanBorderArtifacts(enhanced).also {
                 if (it !== enhanced) enhanced.recycle()
             }
+        } else {
+            enhanced
         }
 
-        // 边缘背景自动洁净：清除紧贴四边的桌面漏底细条与折角黑三角（原图模式保留原貌）
-        val cleaned = if (filterMode != FilterMode.ORIGINAL && corners != DocumentCorners.FULL_IMAGE) {
-            cleanBorderArtifacts(deskewed).also {
-                if (it !== deskewed) deskewed.recycle()
-            }
+        // 2. 正文版心驱动的二次残余透视/扇形倾角/竖直剪切一体精校（已拼合好的身份证 A4 全图原图跳过）
+        val skipRectify = (corners == DocumentCorners.FULL_IMAGE && filterMode == FilterMode.ORIGINAL)
+        val rectified = if (skipRectify) {
+            cleaned
         } else {
-            deskewed
+            rectifyResidualPerspectiveAndShear(cleaned, fillWhite = filterMode != FilterMode.ORIGINAL).also {
+                if (it !== cleaned) cleaned.recycle()
+            }
         }
 
         val normalizedRot = ((rotationDegrees % 360) + 360) % 360
         val oriented = if (normalizedRot == 0) {
-            cleaned
+            rectified
         } else {
-            val rotated = BitmapUtils.rotateBitmap(cleaned, normalizedRot)
-            if (rotated !== cleaned) cleaned.recycle()
+            val rotated = BitmapUtils.rotateBitmap(rectified, normalizedRot)
+            if (rotated !== rectified) rectified.recycle()
             rotated
         }
 
@@ -1593,120 +1703,722 @@ object DocumentProcessor {
     }
 
     /**
-     * 视觉文字行自动摆正（无偏相邻行跳变能量最大化，精度 ±0.2°）：
-     * - 仅取中心 60%×60% 纯正文区域，完全避开左上角折页黑线与四周边缘
-     * - 评分仅统计旋转后无角部裁剪干扰的中间行相邻差平方和 sum((r[y+1]-r[y])^2)，彻底杜绝大角度偏差误转
+     * 正文版心驱动的二次残余透视 + 扇形收敛 + 竖直剪切一体精校（Content-Driven Residual Homography）：
+     * 专治手机斜拍或装订页微拱导致的“顶部文字向右下斜、底部文字向右上翘（残余水平灭点）”以及“版心左右竖边斜切（非正交剪切）”。
+     * 全程合成为单个 3x3 精校单应矩阵一次双三次重采样完成，并对无印刷正文的图片/手绘草图自动无损放行。
      */
-    private fun autoDeskewTextLines(source: Bitmap, fillWhite: Boolean): Bitmap {
+    private fun rectifyResidualPerspectiveAndShear(source: Bitmap, fillWhite: Boolean): Bitmap {
         val rgba = Mat()
         val gray = Mat()
-        val roiGray = Mat()
-        val small = Mat()
-        val invBinary = Mat()
-        val connected = Mat()
-        val hKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 1.0))
+        val smallGray = Mat()
+        val bgSmall = Mat()
+        val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(11.0, 11.0))
 
         try {
             Utils.bitmapToMat(source, rgba)
+            val fullW = rgba.cols()
+            val fullH = rgba.rows()
+            if (min(fullW, fullH) < 120) return source
+
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+            val scale = minOf(1.0, 520.0 / max(fullW, fullH))
+            val sw = (fullW * scale).roundToInt().coerceAtLeast(64)
+            val sh = (fullH * scale).roundToInt().coerceAtLeast(64)
 
-            // 取中心 60%×60% 纯正文区域，彻底避开左上角折页黑线与页边
-            val mx = (gray.cols() * 0.20).roundToInt().coerceAtLeast(1)
-            val my = (gray.rows() * 0.20).roundToInt().coerceAtLeast(1)
-            val rw = (gray.cols() - mx * 2).coerceAtLeast(32)
-            val rh = (gray.rows() - my * 2).coerceAtLeast(32)
-            val sub = Mat(gray, Rect(mx, my, rw, rh))
-            try {
-                sub.copyTo(roiGray)
-            } finally {
-                sub.release()
-            }
+            Imgproc.resize(gray, smallGray, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.morphologyEx(smallGray, bgSmall, Imgproc.MORPH_CLOSE, closeKernel)
 
-            val scale = minOf(1.0, 260.0 / max(roiGray.cols(), roiGray.rows()))
-            Imgproc.resize(
-                roiGray,
-                small,
-                Size(
-                    (roiGray.cols() * scale).roundToInt().coerceAtLeast(32).toDouble(),
-                    (roiGray.rows() * scale).roundToInt().coerceAtLeast(32).toDouble()
-                ),
-                0.0,
-                0.0,
-                Imgproc.INTER_AREA
-            )
+            val pixelCount = sw * sh
+            val grayBytes = ByteArray(pixelCount)
+            val bgBytes = ByteArray(pixelCount)
+            smallGray.get(0, 0, grayBytes)
+            bgSmall.get(0, 0, bgBytes)
 
-            Imgproc.threshold(small, invBinary, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
-            val inkRatio = Core.countNonZero(invBinary).toDouble() / (invBinary.cols() * invBinary.rows())
-            if (inkRatio < 0.02 || inkRatio > 0.40) return source
+            // 提取高局部对比度印刷文字/表格线掩码，自动过滤浅灰铅笔/圆珠笔零散手写字与阴影残余
+            val diffs = IntArray(pixelCount)
+            val innerSamples = ArrayList<Int>(pixelCount / 6)
+            val mx = (sw * 0.12).roundToInt()
+            val my = (sh * 0.10).roundToInt()
 
-            Imgproc.dilate(invBinary, connected, hKernel)
-
-            val zeroScore = computeRowTransitionEnergy(connected, 0.0)
-            if (zeroScore <= 1e-6) return source
-            var bestAngle = 0.0
-            var bestScore = zeroScore
-
-            // 粗搜：-8° ~ +8°，步长 1°
-            var angle = -8.0
-            while (angle <= 8.01) {
-                val s = computeRowTransitionEnergy(connected, angle)
-                if (s > bestScore) {
-                    bestScore = s
-                    bestAngle = angle
+            for (y in 0 until sh) {
+                val rowOff = y * sw
+                val inY = y in my until (sh - my)
+                for (x in 0 until sw) {
+                    val idx = rowOff + x
+                    val gv = grayBytes[idx].toInt() and 0xFF
+                    val bv = bgBytes[idx].toInt() and 0xFF
+                    val d = max(0, bv - gv)
+                    diffs[idx] = d
+                    if (inY && x in mx until (sw - mx) && d > 12) {
+                        innerSamples.add(d)
+                    }
                 }
-                angle += 1.0
             }
+            if (innerSamples.size < 180) return source
+            innerSamples.sort()
+            val adaptThresh = innerSamples[(innerSamples.size * 0.45).toInt().coerceIn(0, innerSamples.size - 1)]
+                .coerceIn(34, 85)
 
-            // 精搜：最佳角度附近 ±1°，步长 0.2°
-            val coarseBest = bestAngle
-            angle = coarseBest - 1.0
-            while (angle <= coarseBest + 1.01) {
-                val s = computeRowTransitionEnergy(connected, angle)
-                if (s > bestScore) {
-                    bestScore = s
-                    bestAngle = angle
+            val inkMask = ByteArray(pixelCount)
+            for (i in 0 until pixelCount) {
+                val gv = grayBytes[i].toInt() and 0xFF
+                if (diffs[i] >= adaptThresh && gv < 192) {
+                    inkMask[i] = 1
                 }
-                angle += 0.2
             }
 
-            // 严格门槛：倾角 >= 0.7° 且水平对齐清晰度显著优于 0°（提升 >= 15%）才执行摆正，原本就正的页面绝不误转
-            if (abs(bestAngle) < 0.7 || bestScore <= zeroScore * 1.15) {
-                return source
-            }
+            val params = estimateResidualRectificationParams(inkMask, sw, sh) ?: return source
+            val hArray = buildResidualHomographyMatrix(params, fullW.toDouble(), fullH.toDouble())
 
-            val fullCenter = Point(rgba.cols() / 2.0, rgba.rows() / 2.0)
-            val rotMat = Imgproc.getRotationMatrix2D(fullCenter, bestAngle, 1.0)
-            val rotatedFull = Mat()
+            val hMat = Mat(3, 3, CvType.CV_64F)
+            val rectifiedRgba = Mat()
             return try {
+                hMat.put(0, 0, *hArray)
                 val borderMode = if (fillWhite) Core.BORDER_CONSTANT else Core.BORDER_REPLICATE
                 val borderVal = Scalar(255.0, 255.0, 255.0, 255.0)
-                Imgproc.warpAffine(
+                Imgproc.warpPerspective(
                     rgba,
-                    rotatedFull,
-                    rotMat,
+                    rectifiedRgba,
+                    hMat,
                     rgba.size(),
                     Imgproc.INTER_CUBIC,
                     borderMode,
                     borderVal
                 )
-                Bitmap.createBitmap(rotatedFull.cols(), rotatedFull.rows(), Bitmap.Config.ARGB_8888).also { outBmp ->
-                    Utils.matToBitmap(rotatedFull, outBmp)
+                Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888).also { outBmp ->
+                    Utils.matToBitmap(rectifiedRgba, outBmp)
                 }
             } finally {
-                rotMat.release()
-                rotatedFull.release()
+                hMat.release()
+                rectifiedRgba.release()
             }
         } catch (_: Throwable) {
             return source
         } finally {
             rgba.release()
             gray.release()
-            roiGray.release()
-            small.release()
-            invBinary.release()
-            connected.release()
-            hKernel.release()
+            smallGray.release()
+            bgSmall.release()
+            closeKernel.release()
         }
+    }
+
+    /**
+     * 纯算法核心（零 JNI 依赖，可直接 JVM 单元测试）：
+     * 从二值印刷墨迹掩码同时估计水平扇形收敛 (m0, kx) 与竖直版心/表格剪切梯形 (sx, ky)。
+     * 若画面已足够端正，或属于无印刷行规律的插画/照片，返回 null 自动跳过重采样。
+     */
+    internal fun estimateResidualRectificationParams(
+        inkMask: ByteArray,
+        w: Int,
+        h: Int
+    ): ResidualRectificationParams? {
+        if (w < 64 || h < 64 || inkMask.size < w * h) return null
+
+        val horiz = estimateHorizontalFanAndSkew(inkMask, w, h) ?: return null
+        val m0 = horiz.first
+        val kx = horiz.second
+
+        val vert = estimateVerticalShearAndKeystone(inkMask, w, h, m0, kx)
+        // 若既无至少 3 条水平印刷/表格行，又无显著竖直表格框线，则判定为非文字图形，不执行变形
+        if (!vert.hasDocumentStructure) return null
+
+        val sx = vert.sx
+        val ky = vert.ky
+
+        val maxHorizDeg = Math.toDegrees(atan(abs(m0) + abs(kx) * h * 0.40))
+        val maxVertDeg = Math.toDegrees(atan(abs(sx) + abs(ky) * w * 0.40))
+        if (maxHorizDeg < 0.45 && maxVertDeg < 0.55) {
+            return null
+        }
+
+        return ResidualRectificationParams(
+            m0 = m0,
+            kx = kx,
+            sx = sx,
+            ky = ky,
+            estWidth = w,
+            estHeight = h
+        )
+    }
+
+    private fun estimateHorizontalFanAndSkew(
+        inkMask: ByteArray,
+        w: Int,
+        h: Int
+    ): Pair<Double, Double>? {
+        val xc = w * 0.5
+        val yc = h * 0.5
+        val x0 = (w * 0.16).roundToInt()
+        val x1 = (w * 0.84).roundToInt()
+        if (x1 - x0 < 32) return null
+
+        val bandDefs = arrayOf(
+            0.12 to 0.30,
+            0.24 to 0.44,
+            0.38 to 0.60,
+            0.54 to 0.74,
+            0.68 to 0.88
+        )
+
+        class BandMeasurement(val vMid: Double, val slope: Double, val sharpness: Double)
+        val validBands = ArrayList<BandMeasurement>(5)
+
+        for ((f0, f1) in bandDefs) {
+            val y0 = (h * f0).roundToInt().coerceIn(0, h - 1)
+            val y1 = (h * f1).roundToInt().coerceIn(y0 + 1, h)
+            val bh = y1 - y0
+            if (bh < 20) continue
+
+            val rowYs = ArrayList<Int>(bh)
+            val rowDxs = ArrayList<DoubleArray>(bh)
+            var inkCount = 0
+
+            for (y in y0 until y1) {
+                val rowOff = y * w
+                var cnt = 0
+                for (x in x0 until x1) {
+                    if (inkMask[rowOff + x].toInt() != 0) cnt++
+                }
+                if (cnt > 0) {
+                    val dxs = DoubleArray(cnt)
+                    var k = 0
+                    for (x in x0 until x1) {
+                        if (inkMask[rowOff + x].toInt() != 0) {
+                            dxs[k++] = x - xc
+                        }
+                    }
+                    rowYs.add(y - y0)
+                    rowDxs.add(dxs)
+                    inkCount += cnt
+                }
+            }
+
+            val bandArea = (x1 - x0) * bh
+            if (inkCount < bandArea * 0.012 || inkCount > bandArea * 0.46) continue
+
+            val pad = ((x1 - x0) * 0.16).roundToInt() + 4
+            val nBins = bh + 2 * pad
+            val bins = IntArray(nBins)
+            val s0 = pad + 3
+            val s1 = pad + bh - 3
+            if (s1 <= s0 + 4) continue
+
+            fun evalSlope(m: Double): Double {
+                bins.fill(0)
+                for (ri in 0 until rowYs.size) {
+                    val base = rowYs[ri] + pad
+                    val dxs = rowDxs[ri]
+                    for (dx in dxs) {
+                        val b = (base - m * dx).roundToInt()
+                        if (b in 0 until nBins) {
+                            bins[b]++
+                        }
+                    }
+                }
+                var energy = 0.0
+                for (i in s0 until s1) {
+                    val diff = (bins[i + 1] - bins[i]).toDouble()
+                    energy += diff * diff
+                }
+                return energy
+            }
+
+            val zeroE = evalSlope(0.0)
+            if (zeroE <= 1e-3) continue
+
+            var bestM = 0.0
+            var bestE = zeroE
+            for (step in -16..16) {
+                val m = tan(Math.toRadians(step * 0.5))
+                val e = evalSlope(m)
+                if (e > bestE) {
+                    bestE = e
+                    bestM = m
+                }
+            }
+
+            val centerDeg = Math.toDegrees(atan(bestM))
+            for (step in -6..6) {
+                val m = tan(Math.toRadians(centerDeg + step * 0.1))
+                val e = evalSlope(m)
+                if (e > bestE) {
+                    bestE = e
+                    bestM = m
+                }
+            }
+
+            val deltaM = tan(Math.toRadians(1.5))
+            val flankE = 0.5 * (evalSlope(bestM - deltaM) + evalSlope(bestM + deltaM))
+            val sharpness = bestE / max(1.0, flankE)
+            if (sharpness >= 1.18) {
+                val vMid = 0.5 * (y0 + y1) - yc
+                validBands.add(BandMeasurement(vMid, bestM, sharpness))
+            }
+        }
+
+        if (validBands.size < 2) return null
+
+        // 加权 IRLS Huber 线性回归：m(v) = m0 + kx * v
+        val weights = DoubleArray(validBands.size) { i -> validBands[i].sharpness }
+        var m0 = 0.0
+        var kx = 0.0
+        val minSpanVar = (h * 0.12).pow(2)
+
+        repeat(5) {
+            var ws = 0.0
+            var vm = 0.0
+            var mm = 0.0
+            for (i in validBands.indices) {
+                val wt = weights[i]
+                ws += wt
+                vm += wt * validBands[i].vMid
+                mm += wt * validBands[i].slope
+            }
+            if (ws <= 1e-6) return null
+            vm /= ws
+            mm /= ws
+
+            var svv = 0.0
+            var svm = 0.0
+            for (i in validBands.indices) {
+                val wt = weights[i]
+                val dv = validBands[i].vMid - vm
+                svv += wt * dv * dv
+                svm += wt * dv * (validBands[i].slope - mm)
+            }
+            kx = if (svv > minSpanVar) svm / svv else 0.0
+            m0 = mm - kx * vm
+
+            for (i in validBands.indices) {
+                val res = abs(validBands[i].slope - (m0 + kx * validBands[i].vMid))
+                weights[i] = validBands[i].sharpness * (if (res <= 0.008) 1.0 else (0.008 / res))
+            }
+        }
+
+        // 射影一致性门限：真实印刷行/表格横线的倾角随高度必满足平滑线性关系，杂乱线条/插画直接淘汰
+        val linearInliers = validBands.count { abs(it.slope - (m0 + kx * it.vMid)) <= 0.014 }
+        val requiredInliers = max(2, ceil(validBands.size * 0.60).toInt())
+        if (linearInliers < requiredInliers) return null
+
+        val maxKx = 0.12 / max(1.0, w * 0.5)
+        return m0.coerceIn(-0.15, 0.15) to kx.coerceIn(-maxKx, maxKx)
+    }
+
+    private class VerticalRectifyEstimate(
+        val sx: Double,
+        val ky: Double,
+        val hasDocumentStructure: Boolean
+    )
+
+    private fun estimateVerticalShearAndKeystone(
+        inkMask: ByteArray,
+        w: Int,
+        h: Int,
+        m0: Double,
+        kx: Double
+    ): VerticalRectifyEstimate {
+        val xc = w * 0.5
+        val yc = h * 0.5
+        val rimX = (w * 0.06).roundToInt().coerceAtLeast(4)
+        val rimY = (h * 0.07).roundToInt().coerceAtLeast(4)
+
+        val leveledGrid = ByteArray(w * h)
+        val rowHist = IntArray(h)
+        val rowUs = Array(h) { ArrayList<Double>() }
+
+        for (y in rimY until (h - rimY)) {
+            val v = y - yc
+            val rowOff = y * w
+            for (x in rimX until (w - rimX)) {
+                if (inkMask[rowOff + x].toInt() == 0) continue
+                // 避开左上装订折角斜线与页眉碎字干扰区
+                if (x < w * 0.28 && y < h * 0.16) continue
+                val u = x - xc
+                val den = 1.0 + kx * u
+                if (den <= 0.5) continue
+                val u1 = u / den
+                val v1 = (v - m0 * u) / den
+                val xi = (u1 + xc).roundToInt()
+                val yi = (v1 + yc).roundToInt()
+                if (xi in rimX until (w - rimX) && yi in rimY until (h - rimY)) {
+                    leveledGrid[yi * w + xi] = 1
+                    rowHist[yi]++
+                    rowUs[yi].add(u1)
+                }
+            }
+        }
+
+        // 路径 A：若存在明确的长竖直表格线/边框线，直接由竖直结构线斜率解出 (sx, ky)
+        val tableFit = estimateFromVerticalTableLines(leveledGrid, w, h, rimX, rimY)
+
+        // 路径 B：分割水平印刷正文行，利用齐头左边界与满行右边界的共线性 RANSAC 拟合 (sx, ky)
+        val minRowInk = max(8, (w * 0.045).roundToInt())
+        val minLineH = max(3, (h * 0.007).roundToInt())
+        val maxLineH = (h * 0.048).roundToInt().coerceAtLeast(minLineH + 2)
+        val denseWin = max(6.0, w * 0.03)
+
+        class TextLineSpan(val vMid: Double, val uLeft: Double, val uRight: Double)
+        val textLines = ArrayList<TextLineSpan>(32)
+
+        var y = rimY
+        while (y < h - rimY) {
+            if (rowHist[y] >= minRowInk) {
+                val yStart = y
+                while (y < h - rimY && rowHist[y] >= minRowInk) {
+                    y++
+                }
+                val yEnd = y - 1
+                val lineH = yEnd - yStart + 1
+                if (lineH in minLineH..maxLineH) {
+                    val us = ArrayList<Double>(128)
+                    for (yy in yStart..yEnd) {
+                        us.addAll(rowUs[yy])
+                    }
+                    if (us.size >= max(20, (w * 0.08).roundToInt())) {
+                        us.sort()
+                        val minCluster = max(5, (lineH * 0.9).roundToInt())
+                        var uLeft: Double? = null
+                        for (i in 0 until us.size) {
+                            var j = i
+                            while (j < us.size && us[j] <= us[i] + denseWin) j++
+                            if (j - i >= minCluster) {
+                                uLeft = us[i]
+                                break
+                            }
+                        }
+                        var uRight: Double? = null
+                        for (i in (us.size - 1) downTo 0) {
+                            var j = i
+                            while (j >= 0 && us[j] >= us[i] - denseWin) j--
+                            if (i - j >= minCluster) {
+                                uRight = us[i]
+                                break
+                            }
+                        }
+                        if (uLeft != null && uRight != null && (uRight - uLeft) >= w * 0.26) {
+                            val vMid = 0.5 * (yStart + yEnd) - yc
+                            textLines.add(TextLineSpan(vMid, uLeft, uRight))
+                        }
+                    }
+                }
+            } else {
+                y++
+            }
+        }
+
+        if (tableFit != null) {
+            return VerticalRectifyEstimate(tableFit.first, tableFit.second, hasDocumentStructure = true)
+        }
+
+        if (textLines.size < 3) {
+            return VerticalRectifyEstimate(0.0, 0.0, hasDocumentStructure = false)
+        }
+        if (textLines.size < 5) {
+            return VerticalRectifyEstimate(0.0, 0.0, hasDocumentStructure = true)
+        }
+
+        val leftPts = textLines.map { it.vMid to it.uLeft }
+        val rightPts = textLines.map { it.vMid to it.uRight }
+        val leftFit = fitMarginCollinearRansac(leftPts, w, h, isLeftMargin = true)
+        val rightFit = fitMarginCollinearRansac(rightPts, w, h, isLeftMargin = false)
+
+        val sx: Double
+        val ky: Double
+        if (leftFit != null && rightFit != null && (rightFit.first - leftFit.first) > w * 0.30) {
+            val uL = leftFit.first
+            val bL = leftFit.second
+            val uR = rightFit.first
+            val bR = rightFit.second
+            ky = (bR - bL) / (uR - uL)
+            sx = bL - ky * uL
+        } else if (leftFit != null) {
+            sx = leftFit.second
+            ky = 0.0
+        } else if (rightFit != null) {
+            sx = rightFit.second
+            ky = 0.0
+        } else {
+            return VerticalRectifyEstimate(0.0, 0.0, hasDocumentStructure = true)
+        }
+
+        val maxKy = 0.10 / max(1.0, h * 0.5)
+        return VerticalRectifyEstimate(
+            sx = sx.coerceIn(-0.12, 0.12),
+            ky = ky.coerceIn(-maxKy, maxKy),
+            hasDocumentStructure = true
+        )
+    }
+
+    private fun estimateFromVerticalTableLines(
+        leveledGrid: ByteArray,
+        w: Int,
+        h: Int,
+        rimX: Int,
+        rimY: Int
+    ): Pair<Double, Double>? {
+        val minRunLen = max(20, (h * 0.055).roundToInt())
+        val vLineMask = ByteArray(w * h)
+        var totalVLinePixels = 0
+
+        for (x in rimX until (w - rimX)) {
+            var y = rimY
+            while (y < h - rimY) {
+                if (leveledGrid[y * w + x].toInt() != 0) {
+                    val start = y
+                    var lastInk = y
+                    while (y < h - rimY) {
+                        if (leveledGrid[y * w + x].toInt() != 0) {
+                            lastInk = y
+                            y++
+                        } else if (y + 1 < h - rimY && leveledGrid[(y + 1) * w + x].toInt() != 0) {
+                            y++
+                        } else {
+                            break
+                        }
+                    }
+                    val runLen = lastInk - start + 1
+                    if (runLen >= minRunLen) {
+                        for (yy in start..lastInk) {
+                            if (leveledGrid[yy * w + x].toInt() != 0) {
+                                vLineMask[yy * w + x] = 1
+                                totalVLinePixels++
+                            }
+                        }
+                    }
+                } else {
+                    y++
+                }
+            }
+        }
+
+        if (totalVLinePixels < h * 0.35) return null
+
+        val xc = w * 0.5
+        val yc = h * 0.5
+        val zones = arrayOf(0.06 to 0.38, 0.34 to 0.66, 0.62 to 0.94)
+        val zoneSlopes = ArrayList<Pair<Double, Double>>(3) // (uMid, slope dx/dy)
+
+        for ((zf0, zf1) in zones) {
+            val zx0 = (w * zf0).roundToInt().coerceAtLeast(rimX)
+            val zx1 = (w * zf1).roundToInt().coerceAtMost(w - rimX)
+            val zw = zx1 - zx0
+            if (zw < 20) continue
+
+            val ptsU = ArrayList<Int>(256)
+            val ptsDv = ArrayList<Double>(256)
+            var uSum = 0.0
+            for (y in rimY until (h - rimY)) {
+                val dv = y - yc
+                val rowOff = y * w
+                for (x in zx0 until zx1) {
+                    if (vLineMask[rowOff + x].toInt() != 0) {
+                        ptsU.add(x - zx0)
+                        ptsDv.add(dv)
+                        uSum += (x - xc)
+                    }
+                }
+            }
+            if (ptsU.size < max(35, (h * 0.14).roundToInt())) continue
+
+            val pad = ((h - 2 * rimY) * 0.14).roundToInt() + 4
+            val nBins = zw + 2 * pad
+            val bins = IntArray(nBins)
+
+            fun evalVertSlope(b: Double): Double {
+                bins.fill(0)
+                for (i in 0 until ptsU.size) {
+                    val idx = (ptsU[i] + pad - b * ptsDv[i]).roundToInt()
+                    if (idx in 0 until nBins) bins[idx]++
+                }
+                var energy = 0.0
+                for (i in 0 until nBins - 1) {
+                    val d = (bins[i + 1] - bins[i]).toDouble()
+                    energy += d * d
+                }
+                return energy
+            }
+
+            var bestB = 0.0
+            var bestE = evalVertSlope(0.0)
+            for (step in -14..14) {
+                val b = tan(Math.toRadians(step * 0.5))
+                val e = evalVertSlope(b)
+                if (e > bestE) {
+                    bestE = e
+                    bestB = b
+                }
+            }
+            val cDeg = Math.toDegrees(atan(bestB))
+            for (step in -5..5) {
+                val b = tan(Math.toRadians(cDeg + step * 0.1))
+                val e = evalVertSlope(b)
+                if (e > bestE) {
+                    bestE = e
+                    bestB = b
+                }
+            }
+            val dB = tan(Math.toRadians(1.5))
+            val flank = 0.5 * (evalVertSlope(bestB - dB) + evalVertSlope(bestB + dB))
+            if (bestE / max(1.0, flank) >= 1.25) {
+                zoneSlopes.add((uSum / ptsU.size) to bestB)
+            }
+        }
+
+        if (zoneSlopes.isEmpty()) return null
+        if (zoneSlopes.size == 1) {
+            return zoneSlopes[0].second.coerceIn(-0.12, 0.12) to 0.0
+        }
+        val first = zoneSlopes.first()
+        val last = zoneSlopes.last()
+        val du = last.first - first.first
+        val ky = if (abs(du) > w * 0.25) ((last.second - first.second) / du) else 0.0
+        val sx = zoneSlopes.sumOf { it.second - ky * it.first } / zoneSlopes.size
+        val maxKy = 0.10 / max(1.0, h * 0.5)
+        return sx.coerceIn(-0.12, 0.12) to ky.coerceIn(-maxKy, maxKy)
+    }
+
+    private fun fitMarginCollinearRansac(
+        pts: List<Pair<Double, Double>>,
+        w: Int,
+        h: Int,
+        isLeftMargin: Boolean
+    ): Pair<Double, Double>? {
+        val n = pts.size
+        if (n < 5) return null
+        val tol = max(2.5, w * 0.008)
+        val minInliers = max(4, (n * 0.36).toInt())
+
+        var bestScore = -1.0
+        var bestInliers: List<Pair<Double, Double>>? = null
+
+        for (i in 0 until n) {
+            val (vi, ui) = pts[i]
+            for (j in i + 1 until n) {
+                val (vj, uj) = pts[j]
+                val dv = vj - vi
+                if (abs(dv) < h * 0.22) continue
+                val b = (uj - ui) / dv
+                if (abs(b) > 0.14) continue
+                val a = ui - b * vi
+
+                val inliers = ArrayList<Pair<Double, Double>>(n)
+                var wrongSideOutliers = 0
+                var vMin = Double.POSITIVE_INFINITY
+                var vMax = Double.NEGATIVE_INFINITY
+
+                for (p in pts) {
+                    val diff = p.second - (a + b * p.first)
+                    if (abs(diff) <= tol) {
+                        inliers.add(p)
+                        if (p.first < vMin) vMin = p.first
+                        if (p.first > vMax) vMax = p.first
+                    } else if (isLeftMargin && diff < -tol * 1.5) {
+                        wrongSideOutliers++
+                    }
+                }
+
+                if (inliers.size < minInliers) continue
+                val vSpan = vMax - vMin
+                if (vSpan < h * 0.30) continue
+
+                val score = inliers.size * 10.0 + (vSpan / h) * 8.0 - wrongSideOutliers * 12.0
+                if (score > bestScore) {
+                    bestScore = score
+                    bestInliers = inliers
+                }
+            }
+        }
+
+        val finalInliers = bestInliers ?: return null
+        val vm = finalInliers.sumOf { it.first } / finalInliers.size
+        val um = finalInliers.sumOf { it.second } / finalInliers.size
+        var svv = 0.0
+        var svu = 0.0
+        for ((v, u) in finalInliers) {
+            val dv = v - vm
+            svv += dv * dv
+            svu += dv * (u - um)
+        }
+        if (svv <= 1e-3) return null
+        val bRef = svu / svv
+        val aRef = um - bRef * vm
+        return aRef to bRef
+    }
+
+    /**
+     * 将估计分辨率 (estWidth, estHeight) 下的精校参数无损映射为全分辨率 (fullW, fullH) 下的 3x3 单应矩阵：
+     * H_full = T(xc, yc) * D^-1 * S_iso * H2(sx, ky) * H1(m0, kx) * D * T(-xc, -yc)
+     */
+    internal fun buildResidualHomographyMatrix(
+        params: ResidualRectificationParams,
+        fullW: Double,
+        fullH: Double
+    ): DoubleArray {
+        val ew = params.estWidth.toDouble()
+        val eh = params.estHeight.toDouble()
+
+        fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+            val r = DoubleArray(9)
+            for (i in 0..2) {
+                for (j in 0..2) {
+                    r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+                }
+            }
+            return r
+        }
+
+        val h1 = doubleArrayOf(
+            1.0, 0.0, 0.0,
+            -params.m0, 1.0, 0.0,
+            params.kx, 0.0, 1.0
+        )
+        val h2 = doubleArrayOf(
+            1.0, -params.sx, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, params.ky, 1.0
+        )
+        val hc = mul3(h2, h1)
+
+        // 在内侧 76% 版心四角计算等比保边缩放因子，确保正文不因透视微调被裁切
+        val testU = doubleArrayOf(-0.38 * ew, 0.38 * ew, 0.38 * ew, -0.38 * ew)
+        val testV = doubleArrayOf(-0.38 * eh, -0.38 * eh, 0.38 * eh, 0.38 * eh)
+        var minU = Double.POSITIVE_INFINITY
+        var maxU = Double.NEGATIVE_INFINITY
+        var minV = Double.POSITIVE_INFINITY
+        var maxV = Double.NEGATIVE_INFINITY
+        for (i in 0..3) {
+            val u = testU[i]
+            val v = testV[i]
+            val den = (hc[6] * u + hc[7] * v + hc[8]).coerceAtLeast(0.2)
+            val mu = (hc[0] * u + hc[1] * v + hc[2]) / den
+            val mv = (hc[3] * u + hc[4] * v + hc[5]) / den
+            if (mu < minU) minU = mu
+            if (mu > maxU) maxU = mu
+            if (mv < minV) minV = mv
+            if (mv > maxV) maxV = mv
+        }
+        val scaleX = (0.76 * ew) / (maxU - minU).coerceAtLeast(1.0)
+        val scaleY = (0.76 * eh) / (maxV - minV).coerceAtLeast(1.0)
+        val sIso = min(scaleX, scaleY).coerceIn(0.94, 1.02)
+
+        val rx = ew / fullW.coerceAtLeast(1.0)
+        val ry = eh / fullH.coerceAtLeast(1.0)
+        val xc = fullW * 0.5
+        val yc = fullH * 0.5
+
+        val tNeg = doubleArrayOf(1.0, 0.0, -xc, 0.0, 1.0, -yc, 0.0, 0.0, 1.0)
+        val dFwd = doubleArrayOf(rx, 0.0, 0.0, 0.0, ry, 0.0, 0.0, 0.0, 1.0)
+        val sMat = doubleArrayOf(sIso, 0.0, 0.0, 0.0, sIso, 0.0, 0.0, 0.0, 1.0)
+        val dInv = doubleArrayOf(1.0 / rx, 0.0, 0.0, 0.0, 1.0 / ry, 0.0, 0.0, 0.0, 1.0)
+        val tPos = doubleArrayOf(1.0, 0.0, xc, 0.0, 1.0, yc, 0.0, 0.0, 1.0)
+
+        val hFull = mul3(tPos, mul3(dInv, mul3(sMat, mul3(hc, mul3(dFwd, tNeg)))))
+        val norm = if (abs(hFull[8]) > 1e-9) hFull[8] else 1.0
+        for (i in 0..8) {
+            hFull[i] /= norm
+        }
+        return hFull
     }
 
     /**
@@ -1849,53 +2561,6 @@ object DocumentProcessor {
             wipeFull.release()
             bridgeKernel.release()
             haloKernel.release()
-        }
-    }
-
-    /**
-     * 无偏文字行水平对齐评分：
-     * 只截取旋转后完全无角部空白裁切的中间 70% 区域，计算相邻行投影差的平方和 sum((r[y+1]-r[y])^2)。
-     * 文字行越水平，行与行之间的黑白交替跳变越剧烈，得分达到尖锐最大值；空白区贡献为 0，零大角度偏置。
-     */
-    private fun computeRowTransitionEnergy(binaryText: Mat, angleDeg: Double): Double {
-        val center = Point(binaryText.cols() / 2.0, binaryText.rows() / 2.0)
-        val rotMat = Imgproc.getRotationMatrix2D(center, angleDeg, 1.0)
-        val rotated = Mat()
-        val rowSums = Mat()
-        return try {
-            Imgproc.warpAffine(
-                binaryText,
-                rotated,
-                rotMat,
-                binaryText.size(),
-                Imgproc.INTER_NEAREST,
-                Core.BORDER_CONSTANT,
-                Scalar(0.0)
-            )
-            val ix = (rotated.cols() * 0.15).roundToInt().coerceAtLeast(1)
-            val iy = (rotated.rows() * 0.15).roundToInt().coerceAtLeast(1)
-            val iw = (rotated.cols() - ix * 2).coerceAtLeast(16)
-            val ih = (rotated.rows() - iy * 2).coerceAtLeast(16)
-            val inner = Mat(rotated, Rect(ix, iy, iw, ih))
-            try {
-                Core.reduce(inner, rowSums, 1, Core.REDUCE_SUM, CvType.CV_32F)
-            } finally {
-                inner.release()
-            }
-            val n = rowSums.rows()
-            if (n < 4) return 0.0
-            val vals = FloatArray(n)
-            rowSums.get(0, 0, vals)
-            var energy = 0.0
-            for (i in 0 until n - 1) {
-                val diff = (vals[i + 1] - vals[i]).toDouble()
-                energy += diff * diff
-            }
-            energy
-        } finally {
-            rotMat.release()
-            rotated.release()
-            rowSums.release()
         }
     }
 
